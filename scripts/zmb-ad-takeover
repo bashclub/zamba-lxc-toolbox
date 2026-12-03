@@ -1,43 +1,66 @@
 #!/bin/bash
-# zmb-ad-takeover: moves all seven FSMO roles of the domain to this samba DC,
-# e.g. to take over from a Windows DC after zmb-ad-join.
+# zmb-ad-takeover: takes over a domain from its old DC (e.g. a Windows DC
+# after zmb-ad-join): moves all seven FSMO roles to this samba DC, verifies
+# the group policies and removes the old DC with all its traces in AD and DNS.
 # Supports domain/forest functional levels 2008_R2 up to 2016.
 #
-# usage: zmb-ad-takeover [--check] [--fix-level] [--seize [--yes]]
-#   --check      only run the checks and show who holds which role
-#   --fix-level  if this DC runs at a lower functional level than the domain,
-#                set "ad dc functional level" in smb.conf and restart samba
-#   --seize      seize roles whose transfer failed. ONLY if the old owner is
-#                switched off for good and never comes back to the network.
-#   --yes        do not ask before seizing
+# usage: zmb-ad-takeover [OPTIONS]
+#   --check           only check and report, change nothing
+#   --fix-level       if this DC runs at a lower functional level than the
+#                     domain, set "ad dc functional level" and restart samba
+#   --seize           seize roles whose transfer failed. ONLY if the old owner
+#                     is switched off for good and never comes back.
+#   --remove-dc NAME  after the takeover: remove the dead DC NAME from the
+#                     domain (samba-tool domain demote --remove-other-dead-server)
+#                     and delete its DNS records (A/AAAA by its IP addresses,
+#                     e.g. gc._msdcs and the domain itself, SRV, NS, CNAME, PTR).
+#                     NAME must be switched off. With --check: only list them.
+#   --old-ip IP       further IP address of the old DC (repeatable), if its
+#                     own A record is gone already
+#   --yes             do not ask before seizing or removing
+#
+# Typical run:
+#   zmb-ad-takeover --check            # what is the state?
+#   zmb-ad-takeover                    # move roles, verify GPOs
+#   (switch the old DC off or demote it)
+#   zmb-ad-takeover --remove-dc WINDC  # throw out its remains
 #
 # Authenticates with the administrator keytab /root/admin.keytab.
-# Roles held by a DC that no longer exists (e.g. a forcibly removed Windows
-# DC) cannot be transferred: the DNS partition roles are then seized
-# automatically, the other roles only with --seize.
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 set -uo pipefail
 
-SAM=/var/lib/samba/private/sam.ldb
+SAM=${TAKEOVER_SAM:-/var/lib/samba/private/sam.ldb}
 SMB_CONF=/etc/samba/smb.conf
 KEYTAB=/root/admin.keytab
+# GPOs whose AD and sysvol versions differed on the old DC already
+KNOWN_BROKEN=${TAKEOVER_STATE:-/var/lib/zmb-ad-takeover}/gpo-broken-on-old-dc
 ROLES=(schema naming pdc rid infrastructure domaindns forestdns)
 
-check_only=0 fix_level=0 seize=0 yes=0
-for arg in "$@"; do
-  case $arg in
+check_only=0 fix_level=0 seize=0 yes=0 remove_dc="" old_ips=()
+while [ $# -gt 0 ]; do
+  case $1 in
     --check) check_only=1 ;;
     --fix-level) fix_level=1 ;;
     --seize) seize=1 ;;
     --yes) yes=1 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
+    --remove-dc) remove_dc=${2:?--remove-dc needs a DC name}; shift ;;
+    --old-ip) old_ips+=("${2:?--old-ip needs an address}"); shift ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
+  shift
 done
 
 say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
 die () { say ERROR "$*" >&2; exit 1; }
+
+confirm () { # WORD: the admin has to type it
+  [ $yes -eq 1 ] && return 0
+  local answer
+  read -r -p "Type $1 to go on: " answer
+  [ "$answer" = "$1" ]
+}
 
 # values of one attribute from the local database: unfolds LDIF lines and
 # decodes base64 values (deleted objects have a line break in their DN)
@@ -52,6 +75,202 @@ ldb_attr () { # BASE ATTR
           "$2: "*) printf '%s\n' "${line#*: }" ;;
         esac
       done
+}
+
+# The parts that need the binary DNS records and many objects are in python,
+# with the samba bindings every samba DC has.
+#   gpo DST [SRC]    GPOs in AD (GPC) against the sysvol folders (GPT) in DST;
+#                    a version mismatch that SRC (old DC) has too only warns
+#   dns FQDN [IP..]  DNS records pointing to the host FQDN or its addresses;
+#                    prints "#ips ..." and one TAB separated line per record:
+#                    zone name type data deletable(yes|no) kind(dc|host|other)
+#   ad NAME FQDN     AD objects of the DC NAME outside of DNS
+pyhelper () {
+  DOMAIN_DN=$domain_dn FOREST_DN=$forest_dn SAM=$SAM MY_IPS="$(hostname -I 2> /dev/null)" KNOWN_BROKEN=$KNOWN_BROKEN \
+    python3 - "$@" << 'PY'
+import os, re, sys
+import ldb
+
+cmd, args = sys.argv[1], sys.argv[2:]
+domain, forest = os.environ["DOMAIN_DN"], os.environ["FOREST_DN"]
+if os.environ.get("TAKEOVER_TEST"):
+    db = ldb.Ldb(os.environ["SAM"])
+else:
+    from samba.samdb import SamDB
+    from samba.auth import system_session
+    from samba.param import LoadParm
+    lp = LoadParm()
+    lp.load_default()
+    db = SamDB(url=os.environ["SAM"], session_info=system_session(), lp=lp)
+
+
+def search(base, expr, attrs, scope=ldb.SCOPE_SUBTREE):
+    try:
+        return db.search(base=base, scope=scope, expression=expr, attrs=attrs)
+    except ldb.LdbError as e:
+        if e.args[0] == ldb.ERR_NO_SUCH_OBJECT:
+            return []
+        raise
+
+
+def val(msg, attr, default=""):
+    if attr not in msg:
+        return default
+    v = msg[attr][0]
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+
+
+def find_ci(directory, name):
+    """entry of directory matching name ignoring case, or None"""
+    try:
+        for e in os.listdir(directory):
+            if e.lower() == name.lower():
+                return os.path.join(directory, e)
+    except OSError:
+        pass
+    return None
+
+
+def gpt_version(policy_dir):
+    ini = find_ci(policy_dir, "GPT.INI") if policy_dir else None
+    if not ini:
+        return None
+    raw = open(ini, "rb").read()
+    for enc in ("utf-16", "utf-8", "latin-1") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    m = re.search(r"^\s*Version\s*=\s*(\d+)", text, re.M | re.I)
+    return int(m.group(1)) if m else None
+
+
+if cmd == "gpo":
+    policies = os.path.join(args[0], "Policies")
+    src_policies = find_ci(args[1], "Policies") if len(args) > 1 else None
+    errors = 0
+    seen = set()
+    known_file = os.environ["KNOWN_BROKEN"]
+    try:
+        known = set(open(known_file).read().lower().split())
+    except OSError:
+        known = set()
+    new_known = set()
+    gpcs = search("CN=Policies,CN=System," + domain, "(objectClass=groupPolicyContainer)",
+                  ["cn", "displayName", "versionNumber"], ldb.SCOPE_ONELEVEL)
+    if not gpcs:
+        print("  ERROR no GPOs in AD (CN=Policies,CN=System)")
+        errors += 1
+    for m in sorted(gpcs, key=lambda m: val(m, "displayName")):
+        guid = val(m, "cn")
+        name = val(m, "displayName", guid)
+        seen.add(guid.lower())
+        gpc = int(val(m, "versionNumber", "0"))
+        folder = find_ci(policies, guid)
+        gpt = gpt_version(folder)
+        if folder is None:
+            print(f"  ERROR {guid} {name}: no folder in {policies}")
+            errors += 1
+        elif gpt is None:
+            print(f"  ERROR {guid} {name}: no GPT.INI with a version")
+            errors += 1
+        elif gpt != gpc:
+            src_gpt = gpt_version(find_ci(src_policies, guid)) if src_policies else None
+            if src_gpt == gpt or (src_policies is None and guid.lower() in known):
+                print(f"  WARN  {guid} {name}: AD version {gpc}, GPT.INI {gpt}, the same on the old DC (broken there already)")
+                new_known.add(guid.lower())
+            else:
+                print(f"  ERROR {guid} {name}: AD version {gpc}, GPT.INI {gpt}")
+                errors += 1
+        else:
+            print(f"  OK    {guid} {name} (version {gpc})")
+    try:
+        for e in sorted(os.listdir(policies)):
+            if re.fullmatch(r"\{[0-9a-fA-F-]{36}\}", e) and e.lower() not in seen:
+                print(f"  WARN  {e}: folder in sysvol without GPO in AD")
+    except OSError:
+        pass
+    if src_policies is not None:
+        os.makedirs(os.path.dirname(known_file), exist_ok=True)
+        with open(known_file, "w") as f:
+            f.write("".join(g + "\n" for g in sorted(new_known)))
+    sys.exit(1 if errors else 0)
+
+elif cmd == "dns":
+    from samba.ndr import ndr_unpack
+    from samba.dcerpc import dnsp
+    old = args[0].lower().rstrip(".")
+    ips = set(args[1:])
+    my_ips = set(os.environ.get("MY_IPS", "").split())
+    nodes = []
+    for base in ("DC=DomainDnsZones," + domain, "DC=ForestDnsZones," + forest,
+                 "CN=MicrosoftDNS,CN=System," + domain):
+        for m in search(base, "(objectClass=dnsNode)", ["dnsRecord", "dNSTombstoned"]):
+            if val(m, "dNSTombstoned").upper() == "TRUE" or "dnsRecord" not in m:
+                continue
+            recs = [ndr_unpack(dnsp.DnssrvRpcRecord, bytes(v)) for v in m["dnsRecord"]]
+            nodes.append((m.dn.parent().get_rdn_value(), m.dn.get_rdn_value(), recs))
+
+    def fqdn(zone, name):
+        return zone.lower() if name == "@" else f"{name}.{zone}".lower()
+
+    def dn_to_dns(dn):
+        return ".".join(p.split("=", 1)[1] for p in dn.split(",")).lower()
+
+    # names that point to every DC by address: delete only the old address
+    dc_names = {dn_to_dns(domain), dn_to_dns(forest), "gc._msdcs." + dn_to_dns(forest),
+                "domaindnszones." + dn_to_dns(domain), "forestdnszones." + dn_to_dns(forest)}
+
+    for zone, name, recs in nodes:
+        if fqdn(zone, name) == old:
+            ips.update(str(r.data) for r in recs if r.wType in (dnsp.DNS_TYPE_A, dnsp.DNS_TYPE_AAAA))
+    ips -= my_ips
+    print("#ips " + " ".join(sorted(ips)))
+    names = {dnsp.DNS_TYPE_A: "A", dnsp.DNS_TYPE_AAAA: "AAAA", dnsp.DNS_TYPE_NS: "NS",
+             dnsp.DNS_TYPE_CNAME: "CNAME", dnsp.DNS_TYPE_PTR: "PTR", dnsp.DNS_TYPE_SRV: "SRV",
+             dnsp.DNS_TYPE_SOA: "SOA"}
+    for zone, name, recs in nodes:
+        for r in recs:
+            t = r.wType
+            kind = "dc"
+            fq = fqdn(zone, name)
+            if t in (dnsp.DNS_TYPE_A, dnsp.DNS_TYPE_AAAA):
+                hit, data, deletable = str(r.data) in ips, str(r.data), "yes"
+                if fq == old:
+                    kind = "host"
+                elif fq not in dc_names:
+                    # another name on the address of the old DC: maybe a
+                    # service that moved, the admin decides
+                    kind, deletable = "other", "no"
+            elif t == dnsp.DNS_TYPE_PTR:
+                hit, data, deletable = str(r.data).lower().rstrip(".") == old, str(r.data), "yes"
+                kind = "host"
+            elif t in (dnsp.DNS_TYPE_NS, dnsp.DNS_TYPE_CNAME):
+                hit, data, deletable = str(r.data).lower().rstrip(".") == old, str(r.data), "yes"
+            elif t == dnsp.DNS_TYPE_SRV:
+                target = str(r.data.nameTarget)
+                hit = target.lower().rstrip(".") == old
+                data = f"{target} {r.data.wPort} {r.data.wPriority} {r.data.wWeight}"
+                deletable = "yes"
+            elif t == dnsp.DNS_TYPE_SOA:
+                hit, data, deletable = str(r.data.mname).lower().rstrip(".") == old, str(r.data.mname), "no"
+            else:
+                continue
+            if hit:
+                print(f"{zone}\t{name}\t{names[t]}\t{data}\t{deletable}\t{kind}")
+
+elif cmd == "ad":
+    short, fq = args[0], args[1]
+    expr = "(&(!(objectClass=dnsNode))(|(name=%s)(dNSHostName=%s)(sAMAccountName=%s$)))" % (
+        ldb.binary_encode(short), ldb.binary_encode(fq), ldb.binary_encode(short))
+    seen = set()
+    for base in (domain, "CN=Configuration," + forest):
+        for m in search(base, expr, ["dn"]):
+            if str(m.dn).lower() not in seen:
+                seen.add(str(m.dn).lower())
+                print(str(m.dn))
+PY
 }
 
 level_name () {
@@ -94,6 +313,69 @@ show_roles () {
   done
 }
 
+all_roles_mine () {
+  local r s
+  for r in "${ROLES[@]}"; do
+    s=$(role_state "$r")
+    [ "$s" = me ] || [ "$s" = missing ] || return 1
+  done
+}
+
+# GPOs in AD against the sysvol of this DC. full: also compare the sysvol
+# with the old DC, through the mount of sysvol-sync. Returns 1 on errors.
+gpo_check () { # local|full
+  local rc=0 src="" diff
+  if [ "$1" = full ] && [ -f /etc/default/sysvol-sync ]; then
+    # shellcheck disable=SC1091
+    MNT=$(. /etc/default/sysvol-sync; echo "$MNT")
+    if mountpoint -q "$MNT"; then
+      src=$(find "$MNT" -mindepth 1 -maxdepth 1 -type d -iname "$realm" -print -quit)
+    fi
+    if [ -z "$src" ]; then
+      say ERROR "GPOs: cannot compare with the old DC, its sysvol is not mounted on $MNT"
+      rc=1
+    else
+      diff=$(rsync -rcn --delete --itemize-changes --exclude=.DS_Store "$src/" "$sysvol/" 2>&1)
+      if [ -n "$diff" ]; then
+        say ERROR "GPOs: the sysvol of this DC differs from the old DC (rsync dry run, first lines):"
+        printf '%s\n' "$diff" | head -n 20 | sed 's/^/    /'
+        rc=1
+      else
+        say OK "GPOs: the sysvol of this DC is identical to the old DC"
+      fi
+    fi
+  fi
+  say INFO "GPOs: AD against $sysvol/Policies"
+  pyhelper gpo "$sysvol" ${src:+"$src"} || rc=1
+  if ! samba-tool ntacl sysvolcheck > /dev/null 2>&1; then
+    if [ $check_only -eq 1 ]; then
+      say WARN "GPOs: the ACLs of the sysvol are wrong (samba-tool ntacl sysvolcheck)"
+    else
+      say INFO "GPOs: resetting the ACLs of the sysvol"
+      samba-tool ntacl sysvolreset || rc=1
+    fi
+  fi
+  return $rc
+}
+
+# AD objects and DNS records of the old DC; sets dns_residue and ad_residue
+scan_residue () {
+  ad_residue=$(pyhelper ad "$old_short" "$old_fqdn")
+  dns_residue=$(pyhelper dns "$old_fqdn" "${old_ips[@]}")
+  if [ -n "$ad_residue" ]; then
+    say INFO "AD objects of $old_short:"
+    printf '%s\n' "$ad_residue" | sed 's/^/    /'
+  else
+    say OK "no AD objects of $old_short left"
+  fi
+  if grep -qv '^#ips' <<< "$dns_residue"; then
+    say INFO "DNS records of $old_fqdn (zone, name, type, data):"
+    grep -v '^#ips' <<< "$dns_residue" | awk -F '\t' '{ printf "    %-28s %-22s %-5s %s%s\n", $1, $2, $3, $4, ($6 == "other" ? "   (other name on its address: check by hand)" : ($5 == "no" ? "   (change by hand)" : "")) }'
+  else
+    say OK "no DNS records of $old_fqdn left"
+  fi
+}
+
 [ "$(id -u)" -eq 0 ] || die "run as root"
 systemctl is-active -q samba-ad-dc || die "samba-ad-dc is not running"
 
@@ -101,6 +383,14 @@ domain_dn=$(ldb_attr "" defaultNamingContext)
 forest_dn=$(ldb_attr "" rootDomainNamingContext)
 my_dn=$(ldb_attr "" dsServiceName)
 [ -n "$domain_dn" ] && [ -n "$my_dn" ] || die "cannot read $SAM: this is no samba AD DC"
+realm=$(sed -E 's/^DC=//I; s/,DC=/./Ig' <<< "$domain_dn" | tr '[:upper:]' '[:lower:]')
+sysvol=/var/lib/samba/sysvol/$realm
+
+if [ -n "$remove_dc" ]; then
+  old_short=${remove_dc%%.*}
+  old_fqdn=${old_short,,}.$realm
+  [ "${old_short,,}" != "$(hostname -s | tr '[:upper:]' '[:lower:]')" ] || die "--remove-dc names this DC"
+fi
 
 # --- functional levels -------------------------------------------------------
 dom_level=$(ldb_attr "" domainFunctionality)
@@ -141,11 +431,15 @@ principal=$(klist -k "$KEYTAB" 2> /dev/null | awk 'NR > 3 { print $2; exit }')
 kinit -k -t "$KEYTAB" "$principal" || die "kinit with $KEYTAB failed"
 
 # --- replication -------------------------------------------------------------
-if ! repl=$(samba-tool drs showrepl --summary 2>&1); then
+if repl=$(samba-tool drs showrepl --summary 2>&1); then
+  say OK "replication: $(printf '%s' "$repl" | tail -n1)"
+elif [ -n "$remove_dc" ] && all_roles_mine; then
+  # the old DC is switched off: replication with it fails until it is removed
+  say WARN "replication has errors, expected while $old_short is switched off but not removed"
+else
   printf '%s\n' "$repl" >&2
   die "replication of this DC has errors: fix them first (samba-tool drs showrepl)"
 fi
-say OK "replication: $(printf '%s' "$repl" | tail -n1)"
 
 # --- DNS partitions ----------------------------------------------------------
 for r in domaindns forestdns; do
@@ -156,14 +450,28 @@ done
 
 say INFO "role owners now:"
 show_roles
-if [ $check_only -eq 1 ]; then
-  exit 0
+
+# --- GPOs before the takeover --------------------------------------------------
+rc=0
+if [ "$(role_state pdc)" != me ]; then
+  # take the newest sysvol of the old DC before this DC becomes PDC
+  if [ $check_only -eq 0 ] && [ -x /usr/local/bin/sysvol-sync ] && systemctl -q is-enabled sysvol-sync.timer 2> /dev/null; then
+    say INFO "last sysvol sync from the old DC"
+    /usr/local/bin/sysvol-sync || say WARN "sysvol sync failed"
+  fi
+  if ! gpo_check full; then
+    [ $check_only -eq 1 ] && rc=1
+    [ $check_only -eq 1 ] || die "the group policies of this DC are not complete: no role was moved. Fix the sysvol (sysvol-sync, journalctl -u sysvol-sync) and run again."
+  fi
+else
+  gpo_check local || rc=1
 fi
 
-# take the newest sysvol of the Windows DC before this DC becomes PDC
-if [ "$(role_state pdc)" != me ] && [ -x /usr/local/bin/sysvol-sync ] && systemctl -q is-enabled sysvol-sync.timer 2> /dev/null; then
-  say INFO "last sysvol sync from the old DC"
-  /usr/local/bin/sysvol-sync || say WARN "sysvol sync failed: check the GPOs after the takeover"
+if [ $check_only -eq 1 ]; then
+  if [ -n "$remove_dc" ]; then
+    scan_residue
+  fi
+  exit $rc
 fi
 
 # --- transfer ----------------------------------------------------------------
@@ -202,10 +510,7 @@ done
 # --- seize what is left ------------------------------------------------------
 if [ ${#failed[@]} -gt 0 ] && [ $seize -eq 1 ]; then
   say WARN "seizing ${failed[*]}. The old owner must NEVER come back to the network after this."
-  if [ $yes -eq 0 ]; then
-    read -r -p "Type SEIZE to go on: " answer
-    [ "$answer" = SEIZE ] || die "aborted, nothing seized"
-  fi
+  confirm SEIZE || die "aborted, nothing seized"
   still=()
   for r in "${failed[@]}"; do
     samba-tool fsmo seize --role="$r" --force --use-kerberos=required 2>&1 | sed 's/^/    /'
@@ -229,13 +534,82 @@ if [ ${#failed[@]} -gt 0 ]; then
   echo "  Check replication and the old DC; if it is switched off for good: $0 --seize" >&2
   exit 1
 fi
-
 say OK "this DC holds all roles"
-cat << 'EOF'
+
+# --- GPOs after the takeover ---------------------------------------------------
+gpo_check local || { say ERROR "the group policies of this DC are not complete"; rc=1; }
+
+# --- remove the old DC -------------------------------------------------------
+if [ -n "$remove_dc" ]; then
+  scan_residue
+  saved_ips=$(sed -n 's/^#ips //p' <<< "$dns_residue")
+  # shellcheck disable=SC2206
+  check_ips=($saved_ips)
+  for h in "$old_fqdn" "${check_ips[@]}"; do
+    # LDAP only: a regularly demoted DC may go on as member server
+    if timeout 3 bash -c "exec 3<> /dev/tcp/$h/389" 2> /dev/null; then
+      die "$old_short still answers LDAP on $h: switch it off or demote it regularly first. A running DC must never be removed."
+    fi
+  done
+  if [ -z "$ad_residue" ] && ! grep -qv '^#ips' <<< "$dns_residue"; then
+    say OK "nothing of $old_short is left"
+  else
+    say WARN "$old_short and the records above will be removed from the domain for good."
+    confirm "$old_short" || die "aborted, nothing removed"
+    if grep -qi "^CN=$old_short,CN=Servers," <<< "$ad_residue" || grep -qi "^CN=$old_short,OU=Domain Controllers," <<< "$ad_residue"; then
+      say INFO "samba-tool domain demote --remove-other-dead-server=$old_short"
+      samba-tool domain demote --remove-other-dead-server="$old_short" 2>&1 | sed 's/^/    /'
+    fi
+    # the demote removes the A record of the old DC: search with its saved addresses
+    # shellcheck disable=SC2206
+    old_ips=($saved_ips)
+    dns_residue=$(pyhelper dns "$old_fqdn" "${old_ips[@]}")
+    # a computer account left after the demote: the old DC goes on as member
+    # server, its own A and PTR records stay
+    keep_host=0
+    [ -n "$(pyhelper ad "$old_short" "$old_fqdn")" ] && keep_host=1
+    server=$(hostname -f)
+    while IFS=$'\t' read -r zone name type data deletable kind; do
+      [ "$deletable" = yes ] || continue
+      [ "$kind" = host ] && [ $keep_host -eq 1 ] && continue
+      say INFO "deleting $type $name in $zone: $data"
+      samba-tool dns delete "$server" "$zone" "$name" "$type" "$data" --use-kerberos=required 2>&1 | sed 's/^/    /'
+    done < <(grep -v '^#ips' <<< "$dns_residue")
+
+    say INFO "checking again:"
+    scan_residue
+    if [ $keep_host -eq 1 ]; then
+      say INFO "$old_short still has a computer account (member server?): it and its own A/PTR records were kept"
+    fi
+    # left over: DC records, and with keep_host=0 also AD objects and host records
+    left=$(grep -v '^#ips' <<< "$dns_residue" | awk -F '\t' -v k=$keep_host '$5 == "yes" && ($6 == "dc" || ($6 == "host" && k == 0))')
+    if [ -n "$left" ] || { [ $keep_host -eq 0 ] && [ -n "$ad_residue" ]; }; then
+      say ERROR "remains of $old_short are left, see above"
+      rc=1
+    fi
+    if grep -q $'\tSOA\t' <<< "$dns_residue"; then
+      say WARN "the SOA of a zone names $old_short as primary server: dynamic updates may go there. Change it by hand."
+    fi
+    if grep -q $'\tother$' <<< "$dns_residue"; then
+      say WARN "other names still point to an address of $old_short, see above: check them by hand"
+    fi
+  fi
+  if [ -f /etc/default/sysvol-sync ]; then
+    systemctl disable --now sysvol-sync.timer 2> /dev/null
+    rm -f /root/.smbcredentials
+    say OK "sysvol-sync is off and /root/.smbcredentials (admin password) is deleted"
+  fi
+fi
+
+[ $rc -eq 0 ] || exit $rc
+cat << EOF
 Next steps:
   1. Point DHCP (DNS servers) and clients to this DC.
-  2. Demote the old Windows DC regularly (Server Manager or
-     Uninstall-ADDSDomainController). If it is gone without demotion:
-       samba-tool domain demote --remove-other-dead-server=OLD-DC-NAME
-  3. Check the GPOs (samba-tool gpo listall) and samba-tool dbcheck.
 EOF
+if [ -z "$remove_dc" ]; then
+  cat << EOF
+  2. Demote the old DC regularly (Server Manager or Uninstall-ADDSDomainController),
+     or switch it off for good, then: $0 --remove-dc OLD-DC-NAME
+EOF
+fi
+echo "  Check: samba-tool dbcheck --cross-ncs"
