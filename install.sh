@@ -227,6 +227,8 @@ if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]]; then
 fi
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]] || [[ $service == "zmb-member" ]] || [[ $service == "zmb-cups" ]]; then
   pct push $LXC_NBR scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750
+fi
+if [[ $service == zmb-* ]]; then
   pct push $LXC_NBR scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
 fi
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # zmb-harden: hardens a zamba samba container (zmb-ad, zmb-ad-join,
-# zmb-member). Safe to run more than once; installers run it with the level
-# of ZMB_HARDENING in zamba.conf.
+# zmb-member, zmb-cups, zmb-standalone). Safe to run more than once;
+# installers run it with the level of ZMB_HARDENING in zamba.conf.
 #
 # usage: zmb-harden [--check] [--level base|strict] [--aes-only] [--yes]
 #   --check         show the state of every setting, change nothing
@@ -77,6 +77,9 @@ if [[ $server_role == *"domain controller"* ]]; then
   dc=1; role="AD DC"
 elif [[ $server_role == *"member server"* ]] || [ "$(param security | tr '[:lower:]' '[:upper:]')" = ADS ]; then
   dc=0; role="domain member"
+elif [[ $server_role == *standalone* ]]; then
+  # a standalone server is hardened like a member, without winbind
+  dc=0; role="standalone server"
 else
   die "neither an AD DC nor a domain member (server role $server_role)"
 fi
@@ -197,7 +200,13 @@ if [ ${#todo[@]} -gt 0 ]; then
   fi
   say OK "smb.conf changed, backup: $backup"
 
-  if [ $dc -eq 1 ]; then units=(samba-ad-dc); else units=(smbd winbind); fi
+  if [ $dc -eq 1 ]; then
+    units=(samba-ad-dc)
+  elif [ "$role" = "standalone server" ]; then
+    units=(smbd)
+  else
+    units=(smbd winbind)
+  fi
   nmbd_stopped=0
   if [ "$(norm "$(param 'disable netbios')")" = yes ] && [ $dc -eq 0 ]; then
     if systemctl -q is-enabled nmbd 2> /dev/null; then
@@ -239,7 +248,13 @@ if [[ " ${os_todo[*]} " == *" ssh "* ]]; then
     echo "AllowAgentForwarding no"
     echo "MaxAuthTries 4"
     echo "LoginGraceTime 30"
-    if [ $dc -eq 0 ]; then
+    if [ "$role" = "standalone server" ]; then
+      # ssh only for root and the local file server admins
+      admins=smbadmins
+      # shellcheck disable=SC1091
+      [ -f /root/constants-service.conf ] && admins=$(. /root/constants-service.conf 2> /dev/null; echo "${ZMB_ADMIN_GROUP:-smbadmins}")
+      echo "AllowGroups root $admins"
+    elif [ $dc -eq 0 ]; then
       # a member lets domain users log in (winbind): ssh only for root and
       # the domain admins
       admins="domain admins"

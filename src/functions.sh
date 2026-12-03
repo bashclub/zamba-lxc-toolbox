@@ -108,12 +108,6 @@ inst_crowdsec() {
     DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -qq --no-install-recommends crowdsec-firewall-bouncer-nftables
 }
 
-#### Set repo and install 45drives (cockpit) ####
-inst_45drives() {
-    apt_repo "45drives" "https://repo.45drives.com/key/gpg.asc" "https://repo.45drives.com/enterprise/debian" "bookworm" "main"
-    apt update
-}
-
 #### Set repo and install Docker ####
 inst_docker() {
     apt_repo "docker" "https://download.docker.com/linux/debian/gpg" "https://download.docker.com/linux/debian" "$(lsb_release -cs)" stable
@@ -317,6 +311,61 @@ zmb_finish() {
     if [ "${ZMB_HARDENING:-base}" != off ]; then
         /usr/local/sbin/zmb-harden --level "${ZMB_HARDENING:-base}" --yes
     fi
+}
+
+#### SAMFSCON, the Samba FileServer Console (Dennis Bäumer) ####
+# Runs the console as podman quadlet on this zmb-standalone container,
+# published on its address (https://HOST:8444, http :8081 redirects), for
+# this samba server only. Updated by podman-auto-update.timer.
+# https://github.com/onlinecrash24/SAMFSCON
+inst_samfscon() {
+    local ip=${LXC_IP%/*}
+    DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" podman
+
+    # the console creates a self-signed certificate in the volume samfscon-tls
+    # (podman volume inspect samfscon-tls); a real one goes there as
+    # server.crt and server.key. A named volume, because the console runs as
+    # uid 1000, which is the zamba admin user on this container.
+    install -d -m 0755 /etc/containers/systemd
+    cat << EOF > /etc/containers/systemd/samfscon.container
+# SAMFSCON, written by the zamba-lxc-toolbox (inst_samfscon)
+[Unit]
+Description=SAMFSCON, the Samba FileServer Console
+Wants=network-online.target
+After=network-online.target smbd.service
+
+[Container]
+Image=ghcr.io/onlinecrash24/samfscon:latest
+ContainerName=samfscon
+AutoUpdate=registry
+Environment=SAMFSCON_PUBLIC_HOST=${LXC_HOSTNAME}.${LXC_DOMAIN}
+Environment=SAMFSCON_PUBLIC_HTTPS_PORT=8444
+Environment=SAMFSCON_SERVER_HOST=${ip}
+Environment=SAMFSCON_SERVER_MODE=standalone
+Environment=SAMFSCON_WORKGROUP=${ZMB_DOMAIN:-WORKGROUP}
+Environment=SAMFSCON_ALLOW_STANDALONE=1
+Environment=SAMFSCON_LOG_LEVEL=INFO
+PublishPort=${ip}:8444:8443
+PublishPort=${ip}:8081:8080
+Volume=samfscon-tls:/etc/samfscon/tls
+Volume=samfscon-cache:/var/cache/samfscon
+Volume=samfscon-data:/var/lib/samfscon
+Volume=samfscon-logs:/var/log/samfscon
+ShmSize=64m
+Tmpfs=/run/samfscon:mode=0700,size=8m,U
+NoNewPrivileges=true
+DropCapability=ALL
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl start samfscon.service
+    systemctl enable --now podman-auto-update.timer
 }
 
 #### Sysvol sync of a samba DC joined to a Windows domain ####

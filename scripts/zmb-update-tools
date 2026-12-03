@@ -1,7 +1,7 @@
 #!/bin/bash
 # zmb-update-tools: brings the zamba tools of the current toolbox into an
-# existing zmb-ad, zmb-ad-join, zmb-member or zmb-cups container and sets up
-# the root mapping (zmb-root-map). The hardening is only checked, unless
+# existing zmb-ad, zmb-ad-join, zmb-member, zmb-cups or zmb-standalone
+# container and sets up the root mapping (zmb-root-map, not on standalone). The hardening is only checked, unless
 # --harden LEVEL is given.
 #
 # Run it on the Proxmox host, from the directory of the toolbox:
@@ -28,12 +28,14 @@ if [[ $role == *"domain controller"* ]]; then
   dc=1
 elif [[ ${security^^} == ADS ]]; then
   dc=0
+elif [[ $role == *standalone* ]]; then
+  dc=-1
 else
-  echo "container $ctid is neither a samba AD DC nor a domain member" >&2
+  echo "container $ctid is neither a samba AD DC, a domain member nor a standalone server" >&2
   exit 1
 fi
 
-pct push "$ctid" scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750
+[ $dc -ge 0 ] && pct push "$ctid" scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750
 pct push "$ctid" scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
 if [ $dc -eq 1 ]; then
   pct push "$ctid" scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
@@ -41,7 +43,7 @@ if [ $dc -eq 1 ]; then
 fi
 echo "tools pushed to container $ctid"
 
-pct exec "$ctid" -- /usr/local/sbin/zmb-root-map
+[ $dc -ge 0 ] && pct exec "$ctid" -- /usr/local/sbin/zmb-root-map
 if [ -n "$harden" ]; then
   pct exec "$ctid" -- /usr/local/sbin/zmb-harden --level "$harden" --yes
 else

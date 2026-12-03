@@ -132,6 +132,9 @@ ZMB_IDMAP_RANGE=""
 #   off:    no hardening
 ZMB_HARDENING="base"
 
+# zmb-standalone: SAMFSCON web console (podman) for shares, permissions, sessions and local accounts on https://<ip>:8444
+ZMB_SAMFSCON=1
+
 ############### Mailpiler-Section ###############
 
 PILER_BRANCH=release
