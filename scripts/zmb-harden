@@ -1,0 +1,269 @@
+#!/bin/bash
+# zmb-harden: hardens a zamba samba container (zmb-ad, zmb-ad-join,
+# zmb-member). Safe to run more than once; installers run it with the level
+# of ZMB_HARDENING in zamba.conf.
+#
+# usage: zmb-harden [--check] [--level base|strict] [--aes-only] [--yes]
+#   --check         show the state of every setting, change nothing
+#   --level base    (default) compatible with Windows, UCS and samba DCs,
+#                   Windows 10+, macOS, Linux and SMB2 scanners
+#   --level strict  base plus: SMB3 only (no Windows 7 / Server 2008 R2, no
+#                   SMB2-only scanners), no NetBIOS (port 445 only), on the
+#                   member signing required and encryption offered, on the
+#                   DC no anonymous access
+#   --aes-only      DC only: the KDC issues no RC4 tickets any more. Accounts
+#                   whose password was last set before the domain had AES
+#                   keys (2008 level) cannot get Kerberos tickets until the
+#                   password is changed. Not with Windows DCs in the domain.
+#   --yes           do not ask
+#
+# Every change of smb.conf is checked with testparm and samba is restarted;
+# if samba does not come up again, the old smb.conf is restored.
+# What is hardened by default in samba 4.22 already (no SMB1, NTLMv2 only,
+# no LM hashes, strong LDAP auth, schannel, no MD5) is only checked.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -uo pipefail
+
+SMB_CONF=${HARDEN_SMB_CONF:-/etc/samba/smb.conf}
+STATE=/etc/default/zmb-harden
+BACKUP_DIR=/var/backups/zmb-harden
+SSHD_DROPIN=/etc/ssh/sshd_config.d/10-zamba-hardening.conf
+CHRONY_CONF=/etc/chrony/conf.d/samba.conf
+
+check_only=0 level="" aes_only=0 yes=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check_only=1 ;;
+    --level) level=${2:?--level needs base or strict}; shift ;;
+    --aes-only) aes_only=1 ;;
+    --yes) yes=1 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ -z "$level" ]; then
+  level=base
+  # shellcheck disable=SC1090
+  [ -f "$STATE" ] && level=$(. "$STATE"; echo "${LEVEL:-base}")
+fi
+case $level in base|strict) ;; *) echo "unknown level: $level" >&2; exit 2 ;; esac
+
+say () { local l=$1; shift; printf '[%s] %s\n' "$l" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+param () { testparm -s --parameter-name="$1" "$SMB_CONF" 2> /dev/null; }
+
+conf_set () { # KEY VALUE: in [global], replacing an existing line
+  local tmp
+  tmp=$(mktemp)
+  awk -v key="$1" -v val="$2" '
+    function norm(s) { s = tolower(s); gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+    /^[ \t]*\[/ { if (global && !done) { print "\t" key " = " val; done = 1 }
+                  global = (tolower($0) ~ /^[ \t]*\[global\]/) }
+    global && !done && /=/ { split($0, kv, "="); if (norm(kv[1]) == norm(key)) { print "\t" key " = " val; done = 1; next } }
+    { print }
+    END { if (global && !done) print "\t" key " = " val }
+  ' "$SMB_CONF" > "$tmp" && cat "$tmp" > "$SMB_CONF"
+  rm -f "$tmp"
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+[ -f "$SMB_CONF" ] || die "$SMB_CONF is missing"
+# a member has "server role = auto" with "security = ADS"
+server_role=$(param "server role")
+if [[ $server_role == *"domain controller"* ]]; then
+  dc=1; role="AD DC"
+elif [[ $server_role == *"member server"* ]] || [ "$(param security | tr '[:lower:]' '[:upper:]')" = ADS ]; then
+  dc=0; role="domain member"
+else
+  die "neither an AD DC nor a domain member (server role $server_role)"
+fi
+[ $aes_only -eq 1 ] && [ $dc -eq 0 ] && die "--aes-only is for DCs only"
+say INFO "$role, level $level$([ $aes_only -eq 1 ] && echo ", AES only")"
+
+# --- wanted samba settings: KEY|VALUE|why --------------------------------------
+wanted=()
+# only checked: the defaults of samba 4.22, a change of them would weaken
+# samba. VALUE may list stronger alternatives (a/b), the first one is set.
+checked=(
+  "server min protocol|SMB2_02/SMB2_10/SMB3_00/SMB3_02/SMB3_11/SMB3|no SMB1"
+  "ntlm auth|ntlmv2-only/disabled|no NTLMv1"
+  "lanman auth|No|no LM hashes"
+  "map to guest|Never|no guest access"
+  "reject md5 clients|Yes|no MD5 schannel"
+  "allow insecure wide links|No|no symlinks out of shares"
+)
+if [ $dc -eq 1 ]; then
+  checked+=("ldap server require strong auth|Yes|LDAP simple bind only with TLS"
+            "server schannel|Yes|ZeroLogon"
+            "allow dns updates|secure only|only Kerberos signed DNS updates")
+  # a DC prints nothing: no print spooler (PrintNightmare)
+  wanted+=("disable spoolss|Yes|no print spooler"
+           "load printers|No|no printers"
+           "printcap name|/dev/null|no printers")
+else
+  wanted+=("restrict anonymous|2|no anonymous listing of shares and users")
+fi
+if [ "$level" = strict ]; then
+  wanted+=("server min protocol|SMB3_00/SMB3_02/SMB3_11/SMB3|SMB3 only"
+           "disable netbios|Yes|no NetBIOS"
+           "smb ports|445|no port 139")
+  if [ $dc -eq 1 ]; then
+    wanted+=("restrict anonymous|2|no anonymous access")
+  else
+    wanted+=("server signing|required|signing required"
+             "server smb encrypt|desired|encryption for clients that can")
+  fi
+fi
+if [ $aes_only -eq 1 ]; then
+  wanted+=("kdc default domain supported enctypes|aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96/24|no RC4 tickets")
+fi
+
+norm () { tr '[:upper:]' '[:lower:]' <<< "$1" | sed -E 's/[[:space:],]+/ /g; s/^ //; s/ $//'; }
+
+todo=()
+report () { # LIST-NAME: prints the state, collects what differs in todo
+  local -n list=$1
+  local item key val why cur
+  for item in "${list[@]}"; do
+    IFS='|' read -r key val why <<< "$item"
+    cur=$(param "$key")
+    if [[ "/$(norm "$val")/" == *"/$(norm "$cur")/"* ]]; then
+      printf '  %-4s %-40s %s (%s)\n' OK "$key" "$cur" "$why"
+    else
+      printf '  %-4s %-40s %s, wanted: %s (%s)\n' "-" "$key" "${cur:-?}" "${val%%/*}" "$why"
+      todo+=("$key|${val%%/*}|$why")
+    fi
+  done
+}
+
+say INFO "samba ($SMB_CONF):"
+report checked
+checked_bad=${#todo[@]}
+report wanted
+
+# --- OS: ssh and chrony --------------------------------------------------------
+os_todo=()
+if [ -d /etc/ssh/sshd_config.d ]; then
+  if [ -f "$SSHD_DROPIN" ]; then
+    say OK "ssh: $SSHD_DROPIN"
+  else
+    say INFO "ssh: not hardened"
+    os_todo+=(ssh)
+  fi
+fi
+if [ -f "$CHRONY_CONF" ] && grep -qE '^[[:space:]]*bindcmdaddress[[:space:]]+' "$CHRONY_CONF" \
+   && ! grep -qE '^[[:space:]]*bindcmdaddress[[:space:]]+(127\.0\.0\.1|::1|/)' "$CHRONY_CONF"; then
+  say INFO "chrony: the command port of chronyc is open in the network (bindcmdaddress)"
+  os_todo+=(chrony)
+elif [ -f "$CHRONY_CONF" ]; then
+  say OK "chrony: command port only local"
+fi
+
+if [ $check_only -eq 1 ]; then
+  [ ${#todo[@]} -eq 0 ] && [ ${#os_todo[@]} -eq 0 ] && exit 0
+  exit 1
+fi
+if [ ${#todo[@]} -eq 0 ] && [ ${#os_todo[@]} -eq 0 ]; then
+  say OK "nothing to do"
+  printf 'LEVEL=%s\nAES_ONLY=%s\n' "$level" "$aes_only" > "$STATE"
+  exit 0
+fi
+if [ $checked_bad -gt 0 ]; then
+  say WARN "$checked_bad samba default(s) above were weakened in $SMB_CONF: they are set back"
+fi
+if [ $yes -eq 0 ]; then
+  read -r -p "Apply the changes marked with - ? [y/N] " answer
+  [[ $answer == [yYjJ]* ]] || die "aborted, nothing changed"
+fi
+
+# --- samba ---------------------------------------------------------------------
+if [ ${#todo[@]} -gt 0 ]; then
+  # only errors that the changes add stop the hardening
+  testparm_errors () { testparm -s "$SMB_CONF" 2>&1 > /dev/null | grep -iE 'unknown parameter|error|invalid' | sort -u; }
+  errors_before=$(testparm_errors)
+  mkdir -p "$BACKUP_DIR"
+  backup=$BACKUP_DIR/smb.conf.$(date +%Y%m%d-%H%M%S)
+  cp -p "$SMB_CONF" "$backup"
+  for item in "${todo[@]}"; do
+    IFS='|' read -r key val _ <<< "$item"
+    conf_set "$key" "$val"
+  done
+  if err=$(comm -13 <(printf '%s\n' "$errors_before") <(testparm_errors) | grep .); then
+    cp -p "$backup" "$SMB_CONF"
+    die "testparm: $err - $SMB_CONF restored"
+  fi
+  say OK "smb.conf changed, backup: $backup"
+
+  if [ $dc -eq 1 ]; then units=(samba-ad-dc); else units=(smbd winbind); fi
+  nmbd_stopped=0
+  if [ "$(norm "$(param 'disable netbios')")" = yes ] && [ $dc -eq 0 ]; then
+    if systemctl -q is-enabled nmbd 2> /dev/null; then
+      systemctl disable --now nmbd > /dev/null 2>&1
+      nmbd_stopped=1
+      say OK "nmbd stopped and disabled"
+    fi
+  elif [ $dc -eq 0 ]; then
+    units+=(nmbd)
+  fi
+  systemctl restart "${units[@]}"
+  ok=0
+  for _ in $(seq 1 15); do
+    sleep 2
+    if systemctl -q is-active "${units[@]}" && ss -ltn 'sport = :445' 2> /dev/null | grep -q LISTEN; then
+      ok=1
+      break
+    fi
+  done
+  if [ $ok -eq 0 ]; then
+    cp -p "$backup" "$SMB_CONF"
+    [ $nmbd_stopped -eq 1 ] && systemctl enable --now nmbd > /dev/null 2>&1
+    systemctl restart "${units[@]}"
+    die "samba did not come up with the new settings: $SMB_CONF restored, samba restarted"
+  fi
+  say OK "samba is running with the new settings"
+fi
+
+# --- ssh -----------------------------------------------------------------------
+if [[ " ${os_todo[*]} " == *" ssh "* ]]; then
+  {
+    echo "# zamba hardening (zmb-harden)"
+    if [ -s /root/.ssh/authorized_keys ]; then
+      echo "PermitRootLogin prohibit-password"
+    else
+      say WARN "ssh: root has no authorized_keys, root may still log in with a password" >&2
+    fi
+    echo "X11Forwarding no"
+    echo "AllowAgentForwarding no"
+    echo "MaxAuthTries 4"
+    echo "LoginGraceTime 30"
+    if [ $dc -eq 0 ]; then
+      # a member lets domain users log in (winbind): ssh only for root and
+      # the domain admins
+      admins="domain admins"
+      # shellcheck disable=SC1091
+      [ -f /root/zamba.conf ] && admins=$(. /root/zamba.conf 2> /dev/null; echo "${ZMB_DOMAIN_ADMINS:-domain admins}")
+      echo "AllowGroups root \"${admins,,}\""
+    fi
+  } > "$SSHD_DROPIN"
+  if sshd -t 2> /dev/null; then
+    systemctl reload ssh 2> /dev/null || systemctl reload sshd 2> /dev/null || true
+    say OK "ssh hardened: $SSHD_DROPIN"
+  else
+    rm -f "$SSHD_DROPIN"
+    say WARN "ssh: sshd -t failed with the hardening, left unchanged"
+  fi
+fi
+
+# --- chrony --------------------------------------------------------------------
+if [[ " ${os_todo[*]} " == *" chrony "* ]]; then
+  # the NTP server for the clients stays, only chronyc listens locally again
+  sed -i -E '/^[[:space:]]*bindcmdaddress[[:space:]]+/d' "$CHRONY_CONF"
+  systemctl restart chrony 2> /dev/null || true
+  say OK "chrony: command port only local"
+fi
+
+printf 'LEVEL=%s\nAES_ONLY=%s\n' "$level" "$aes_only" > "$STATE"
+say OK "hardening level $level applied"

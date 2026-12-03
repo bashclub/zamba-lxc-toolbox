@@ -423,7 +423,7 @@ if [ "$dc_level" -lt "$dom_level" ]; then
 fi
 
 # --- kerberos ----------------------------------------------------------------
-[ -s "$KEYTAB" ] || die "$KEYTAB is missing (created by zmb-ad_auto-map-root.sh)"
+[ -s "$KEYTAB" ] || die "$KEYTAB is missing (created by zmb-root-map)"
 ccache=$(mktemp)
 trap 'kdestroy -q 2> /dev/null; rm -f "$ccache"' EXIT
 export KRB5CCNAME="FILE:$ccache"

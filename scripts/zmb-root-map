@@ -1,0 +1,182 @@
+#!/bin/bash
+# zmb-root-map: maps the domain administrator to the local root account of a
+# zamba container (zmb-ad, zmb-ad-join, zmb-member), so that the
+# administrator works on files and shares as root.
+#
+# usage: zmb-root-map [--check | --refresh]
+#   (none)     set up the mapping (again); safe to run more than once
+#   --check    only show the state
+#   --refresh  DC only: export the keytab again and get a new ticket for root
+#              (run by kinit-admin.timer every 4 hours)
+#
+# The administrator is found by its SID (domain SID + RID 500), so a renamed
+# administrator account works too.
+#
+# On a domain member: "username map" with /etc/samba/user.map.
+# On a DC: idmap.ldb maps the administrator to uid 0 already; in addition
+# root gets the keytab /root/admin.keytab and always a Kerberos ticket of the
+# administrator (kinit-admin.timer), so samba-tool and the zamba scripts
+# (smb-backup, zmb-ad-takeover) work without a password. A new keytab is
+# exported every 4 hours, so a changed administrator password is picked up.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -uo pipefail
+
+SMB_CONF=/etc/samba/smb.conf
+USERMAP=/etc/samba/user.map
+KEYTAB=/root/admin.keytab
+
+mode=setup
+case ${1:-} in
+  "") ;;
+  --check) mode=check ;;
+  --refresh) mode=refresh ;;
+  -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+esac
+
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+param () { testparm -s --parameter-name="$1" 2> /dev/null; }
+
+# set KEY = VALUE in [global] of smb.conf, replacing an existing line
+conf_set () {
+  local tmp
+  tmp=$(mktemp)
+  awk -v key="$1" -v val="$2" '
+    function norm(s) { s = tolower(s); gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+    /^[ \t]*\[/ { if (global && !done) { print "\t" key " = " val; done = 1 }
+                  global = (tolower($0) ~ /^[ \t]*\[global\]/) }
+    global && !done && /=/ { split($0, kv, "="); if (norm(kv[1]) == norm(key)) { print "\t" key " = " val; done = 1; next } }
+    { print }
+    END { if (global && !done) print "\t" key " = " val }
+  ' "$SMB_CONF" > "$tmp" && cat "$tmp" > "$SMB_CONF"
+  rm -f "$tmp"
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+[ -f "$SMB_CONF" ] || die "$SMB_CONF is missing"
+
+# a member has "server role = auto" with "security = ADS"
+role=$(param "server role")
+if [[ $role == *"domain controller"* ]]; then
+  dc=1
+elif [[ $role == *"member server"* ]] || [ "$(param security | tr '[:lower:]' '[:upper:]')" = ADS ]; then
+  dc=0
+else
+  die "neither an AD DC nor a domain member (server role $role, security $(param security))"
+fi
+workgroup=$(param workgroup)
+realm=$(param realm | tr '[:lower:]' '[:upper:]')
+
+# --- the administrator, found by its SID ---------------------------------------
+domain_sid=$(wbinfo -D "$workgroup" 2> /dev/null | awk '$1 == "SID" { print $3 }')
+[ -n "$domain_sid" ] || die "winbind does not know the domain $workgroup (is samba/winbind running and joined?)"
+admin_sid=$domain_sid-500
+admin=$(wbinfo --sid-to-name "$admin_sid" 2> /dev/null | sed -E 's/ [0-9]+$//; s/^[^\\/]*[\\/]//')
+[ -n "$admin" ] || die "cannot resolve $admin_sid to a name"
+say INFO "domain administrator: $workgroup\\$admin ($admin_sid)"
+
+refresh_ticket () {
+  local tmp
+  tmp=$(mktemp -u /root/.admin.keytab.XXXXXX)
+  if samba-tool domain exportkeytab "$tmp" --principal="$admin@$realm" > /dev/null 2>&1; then
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$KEYTAB"
+  else
+    rm -f "$tmp"
+    say WARN "exporting the keytab of $admin@$realm failed, keeping the old one"
+  fi
+  kinit -k -t "$KEYTAB" "$admin@$realm" || die "kinit with $KEYTAB failed"
+}
+
+if [ "$mode" = refresh ]; then
+  [ $dc -eq 1 ] || die "--refresh is for DCs only"
+  refresh_ticket
+  exit 0
+fi
+
+# --- state ---------------------------------------------------------------------
+rc=0
+if [ $dc -eq 1 ]; then
+  uid=$(wbinfo --sid-to-uid "$admin_sid" 2> /dev/null)
+  if [ "$uid" = 0 ]; then
+    say OK "idmap: $admin is uid 0 (root) on this DC"
+  else
+    say WARN "idmap: $admin is uid ${uid:-?} on this DC, not 0. Has the account a uidNumber in AD? Samba recommends none for the administrator."
+    rc=1
+  fi
+fi
+if [ "$(param 'username map')" = "$USERMAP" ] && grep -qF "!root = \"$workgroup\\$admin\"" "$USERMAP" 2> /dev/null; then
+  say OK "username map: root = $workgroup\\$admin"
+else
+  say INFO "username map: not set up"
+  [ $dc -eq 0 ] && rc=1
+fi
+if [ $dc -eq 1 ]; then
+  if klist -s 2> /dev/null; then
+    say OK "root has a Kerberos ticket: $(klist 2> /dev/null | awk '/^Default principal/ { print $3 }')"
+  else
+    say INFO "root has no Kerberos ticket"
+    rc=1
+  fi
+  systemctl -q is-enabled kinit-admin.timer 2> /dev/null || { say INFO "kinit-admin.timer is not enabled"; rc=1; }
+fi
+[ "$mode" = check ] && exit $rc
+
+# --- set up --------------------------------------------------------------------
+printf '!root = "%s\\%s" "%s\\%s"\n' "$workgroup" "$admin" "$workgroup" "${admin,,}" > "$USERMAP"
+chmod 644 "$USERMAP"
+conf_set "username map" "$USERMAP"
+testparm -s > /dev/null 2>&1 || die "testparm reports errors in $SMB_CONF"
+smbcontrol all reload-config > /dev/null 2>&1 || true
+say OK "username map: root = $workgroup\\$admin"
+
+if [ $dc -eq 1 ]; then
+  refresh_ticket
+  say OK "keytab $KEYTAB and ticket for $admin@$realm"
+
+  cat > /etc/systemd/system/kinit-admin.service << 'EOF'
+[Unit]
+Description=Keytab and Kerberos ticket of the domain administrator for root
+After=samba-ad-dc.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zmb-root-map --refresh
+EOF
+  cat > /etc/systemd/system/kinit-admin.timer << 'EOF'
+[Unit]
+Description=Keytab and Kerberos ticket of the domain administrator for root
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=4h
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now kinit-admin.timer > /dev/null 2>&1
+  # the old timer of zmb-ad_auto-map-root.sh was wanted by multi-user.target
+  rm -f /etc/systemd/system/multi-user.target.wants/kinit-admin.timer
+
+  # a ticket at login, if the timer's one has expired; replaces the block of
+  # zmb-ad_auto-map-root.sh with its fixed account name
+  profile=/root/.bash_profile
+  touch "$profile"
+  awk '
+    /^# Automatisches Kerberos-Ticket beim Login holen$/ { skip = 1; next }
+    skip { if ($0 == "fi") skip = 0; next }
+    /^# zamba: Kerberos ticket of the domain administrator/ { getline; next }
+    { print }
+  ' "$profile" > "$profile.tmp" && cat "$profile.tmp" > "$profile"
+  rm -f "$profile.tmp"
+  cat >> "$profile" << 'EOF'
+# zamba: Kerberos ticket of the domain administrator (zmb-root-map)
+klist -s 2> /dev/null || /usr/local/sbin/zmb-root-map --refresh > /dev/null 2>&1
+EOF
+  [ -f /root/.profile ] && ! grep -q '\.profile' "$profile" && sed -i '1i [ -f ~/.profile ] && . ~/.profile' "$profile"
+fi
+say OK "root mapping is set up"

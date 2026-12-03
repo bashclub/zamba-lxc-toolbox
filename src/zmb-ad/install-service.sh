@@ -37,7 +37,6 @@ ConditionCapability=
 EOF
 
 cat << EOF > /etc/chrony/conf.d/samba.conf
-bindcmdaddress $(sipcalc ${LXC_IP} | grep -m1 "Host address" | rev | cut -d' ' -f1 | rev)
 server de.pool.ntp.org iburst
 server europe.pool.ntp.org iburst
 allow $(sipcalc ${LXC_IP} | grep -m1 "Network address" | rev | cut -d' ' -f1 | rev)/$(sipcalc ${LXC_IP} | grep -m1 "Network mask (bits)" | rev | cut -d' ' -f1 | rev)
@@ -70,7 +69,7 @@ systemctl daemon-reload
 
 echo "provisioning domain"
 # provision zamba domain
-samba-tool domain provision --use-rfc2307 --realm=$ZMB_REALM --domain=$ZMB_DOMAIN --adminpass=$ZMB_ADMIN_PASS --server-role=dc --backend-store=mdb --dns-backend=SAMBA_INTERNAL
+samba-tool domain provision --use-rfc2307 --realm="$ZMB_REALM" --domain="$ZMB_DOMAIN" --adminpass="$ZMB_ADMIN_PASS" --server-role=dc --backend-store=mdb --dns-backend=SAMBA_INTERNAL
 echo "provosioning finished"
 ln -sf /var/lib/samba/private/krb5.conf /etc/krb5.conf
 
@@ -81,10 +80,12 @@ systemctl unmask samba-ad-dc
 systemctl enable samba-ad-dc
 systemctl restart samba-ad-dc
 
-bash /root/zmb-ad_auto-map-root.sh
 chmod +x /usr/bin/create-service-account
 
 # configure ad backup
 inst_smb_backup
+
+# root = domain administrator, hardening (ZMB_HARDENING)
+zmb_finish
 
 exit 0

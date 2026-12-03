@@ -119,6 +119,19 @@ ZMB_DOMAIN_ADMINS="domain admins"
 # Defines the names of your Zamba shares in a comma separated list
 ZMB_SHARES="share1,share2"
 
+# ID mapping of the domain users on zmb-member and zmb-cups:
+#   rid: IDs computed from the SID, the same on every member, works with every DC (Windows, UCS, samba)
+#   ad:  uidNumber/gidNumber from AD (RFC2307, e.g. UCS); users and groups without them are not visible
+ZMB_IDMAP_BACKEND="rid"
+# ID range of the domain (empty: 10000-999999 for rid, 2000-999999 for ad)
+ZMB_IDMAP_RANGE=""
+
+# Hardening of zmb-ad, zmb-ad-join, zmb-member and zmb-cups (/usr/local/sbin/zmb-harden, run it again with --check):
+#   base:   compatible with Windows, UCS and samba DCs, Windows 10+, macOS, Linux and SMB2 scanners
+#   strict: SMB3 only, no NetBIOS, signing required on members: no Windows 7 and no SMB2-only scanners
+#   off:    no hardening
+ZMB_HARDENING="base"
+
 ############### Mailpiler-Section ###############
 
 PILER_BRANCH=release

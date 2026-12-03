@@ -222,9 +222,12 @@ for f in "$PWD/src/functions.sh" "$PWD/src/constants.conf" "$PWD/src/lxc-base.sh
 done
 
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]]; then
-  pct push $LXC_NBR scripts/zmb-ad_auto-map-root.sh /root/zmb-ad_auto-map-root.sh
   pct push $LXC_NBR scripts/create-service-account /usr/bin/create-service-account
   pct push $LXC_NBR scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
+fi
+if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]] || [[ $service == "zmb-member" ]] || [[ $service == "zmb-cups" ]]; then
+  pct push $LXC_NBR scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750
+  pct push $LXC_NBR scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
 fi
 
 pct exec $LXC_NBR -- sed -i "s,\${service},${service}," /root/zamba.conf

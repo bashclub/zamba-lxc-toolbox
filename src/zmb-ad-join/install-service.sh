@@ -39,7 +39,6 @@ ConditionCapability=
 EOF
 
 cat << EOF > /etc/chrony/conf.d/samba.conf
-bindcmdaddress $(sipcalc ${LXC_IP} | grep -m1 "Host address" | rev | cut -d' ' -f1 | rev)
 server de.pool.ntp.org iburst
 server europe.pool.ntp.org iburst
 allow $(sipcalc ${LXC_IP} | grep -m1 "Network address" | rev | cut -d' ' -f1 | rev)/$(sipcalc ${LXC_IP} | grep -m1 "Network mask (bits)" | rev | cut -d' ' -f1 | rev)
@@ -79,7 +78,7 @@ EOF
 
 systemctl daemon-reload
 
-echo -e "$ZMB_ADMIN_PASS" | kinit -V $ZMB_ADMIN_USER
+printf '%s\n' "$ZMB_ADMIN_PASS" | kinit "$ZMB_ADMIN_USER@$ZMB_REALM"
 # samba runs at 2008_R2 unless told otherwise: a DC below the domain level
 # can join, but cannot take over the FSMO roles (zmb-ad-takeover)
 dom_level=$(ldapsearch -x -LLL -H "ldap://$LXC_DNS" -s base -b "" domainFunctionality | awk '/^domainFunctionality:/ { print $2 }')
@@ -97,8 +96,12 @@ if [ -n "$ad_dc_level" ]; then
   join_opts=(--option="ad dc functional level = $ad_dc_level")
 fi
 
-samba-tool domain join $ZMB_REALM DC --use-kerberos=required --backend-store=mdb "${join_opts[@]}"
+samba-tool domain join "$ZMB_REALM" DC --use-kerberos=required --backend-store=mdb --option="idmap_ldb:use rfc2307 = yes" "${join_opts[@]}"
 
+# keep the options of the join in smb.conf
+if ! grep -qiE '^[[:space:]]*idmap_ldb:use rfc2307' /etc/samba/smb.conf; then
+  sed -i "/^\[global\]/a \\\tidmap_ldb:use rfc2307 = yes" /etc/samba/smb.conf
+fi
 if [ -n "$ad_dc_level" ] && ! grep -qiE '^[[:space:]]*ad dc functional level' /etc/samba/smb.conf; then
   sed -i "/^\[global\]/a \\\tad dc functional level = $ad_dc_level" /etc/samba/smb.conf
 fi
@@ -124,8 +127,10 @@ systemctl unmask samba-ad-dc
 systemctl enable samba-ad-dc
 systemctl restart samba-ad-dc
 
-bash /root/zmb-ad_auto-map-root.sh
 chmod +x /usr/bin/create-service-account
 
 # configure ad backup
 inst_smb_backup
+
+# root = domain administrator, hardening (ZMB_HARDENING)
+zmb_finish

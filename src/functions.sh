@@ -140,7 +140,7 @@ inst_bashclub() {
 #### Online and offline backup of a samba AD DC ####
 # Writes /usr/local/bin/smb-backup with a daily cron job. The online backup
 # authenticates with the administrator keytab /root/admin.keytab (created by
-# zmb-ad_auto-map-root.sh), so no password is stored on disk (#133).
+# zmb-root-map), so no password is stored on disk (#133).
 inst_smb_backup() {
     cat << EOF > /etc/default/smb-backup
 # Settings of /usr/local/bin/smb-backup
@@ -214,6 +214,109 @@ EOF
         create 644 root root
 }
 EOF
+}
+
+#### Samba domain member (zmb-member, zmb-cups) ####
+# Writes /etc/krb5.conf and the [global] section all domain members share to
+# /etc/samba/smb.conf. The caller appends its own [global] lines and shares.
+# ID mapping (ZMB_IDMAP_BACKEND):
+#   rid (default): IDs computed from the SID, the same on every member;
+#                  works with every DC (Windows, UCS, samba)
+#   ad:            uidNumber/gidNumber from AD (RFC2307); users and groups
+#                  without them are not visible. For UCS and domains that
+#                  keep these attributes.
+zmb_member_conf() {
+    local backend=${ZMB_IDMAP_BACKEND:-rid} range
+    case $backend in
+        rid) range=${ZMB_IDMAP_RANGE:-10000-999999} ;;
+        ad) range=${ZMB_IDMAP_RANGE:-2000-999999} ;;
+        *) echo "ZMB_IDMAP_BACKEND must be rid or ad, not $backend" >&2; exit 1 ;;
+    esac
+
+    [ -f /etc/krb5.conf ] && mv /etc/krb5.conf /etc/krb5.conf.bak
+    cat > /etc/krb5.conf << EOF
+[libdefaults]
+	default_realm = $ZMB_REALM
+	dns_lookup_realm = false
+	dns_lookup_kdc = true
+EOF
+
+    [ -f /etc/samba/smb.conf ] && mv /etc/samba/smb.conf /etc/samba/smb.conf.bak
+    cat > /etc/samba/smb.conf << EOF
+[global]
+	workgroup = $ZMB_DOMAIN
+	security = ADS
+	realm = $ZMB_REALM
+	server string = %h server
+
+	vfs objects = acl_xattr shadow_copy2
+	map acl inherit = Yes
+	store dos attributes = Yes
+
+	idmap config * : backend = tdb
+	idmap config * : range = 3000000-3999999
+	idmap config $ZMB_DOMAIN : backend = $backend
+	idmap config $ZMB_DOMAIN : range = $range
+EOF
+    if [ "$backend" = ad ]; then
+        cat >> /etc/samba/smb.conf << EOF
+	idmap config $ZMB_DOMAIN : schema_mode = rfc2307
+	idmap config $ZMB_DOMAIN : unix_nss_info = yes
+EOF
+    fi
+    cat >> /etc/samba/smb.conf << 'EOF'
+
+	winbind refresh tickets = Yes
+	winbind use default domain = Yes
+	winbind separator = /
+	winbind nested groups = yes
+
+	template homedir = /home/%U
+	template shell = /bin/bash
+	bind interfaces only = Yes
+	interfaces = lo eth0
+	log file = /var/log/samba/log.%m
+	logging = syslog
+	max log size = 1000
+	panic action = /usr/share/samba/panic-action %d
+
+	dns proxy = No
+	shadow: snapdir = .zfs/snapshot
+	shadow: sort = desc
+	shadow: format = -%Y-%m-%d-%H%M
+	shadow: snapprefix = ^zfs-auto-snap_\(frequent\)\{0,1\}\(hourly\)\{0,1\}\(daily\)\{0,1\}\(weekly\)\{0,1\}\(monthly\)\{0,1\}\(backup\)\{0,1\}\(manual\)\{0,1\}
+	shadow: delimiter = -20
+EOF
+}
+
+# Joins the domain with a Kerberos ticket of ZMB_ADMIN_USER (no password on
+# the command line), sets up NSS and PAM for the domain users.
+zmb_member_join() {
+    printf '%s\n' "$ZMB_ADMIN_PASS" | kinit "$ZMB_ADMIN_USER@$ZMB_REALM"
+    net ads join --use-kerberos=required createcomputer=Computers
+    kdestroy -q || true
+
+    sed -i -E '/^(passwd|group):/ { /winbind/! s/$/ winbind/ }' /etc/nsswitch.conf
+    sed -i "s|#WINBINDD_OPTS=|WINBINDD_OPTS=|" /etc/default/winbind
+    grep -q pam_mkhomedir /etc/pam.d/common-session \
+        || echo "session optional        pam_mkhomedir.so skel=/etc/skel umask=077" >> /etc/pam.d/common-session
+    systemctl restart winbind
+    # winbind needs a moment for the first connection to the DC
+    for _ in $(seq 1 30); do
+        wbinfo -t > /dev/null 2>&1 && return 0
+        sleep 2
+    done
+    echo "winbind cannot reach the domain (wbinfo -t)" >&2
+    return 1
+}
+
+# Root mapping and hardening of a zamba samba container, see the scripts
+# zmb-root-map and zmb-harden (pushed by install.sh to /usr/local/sbin).
+zmb_finish() {
+    /usr/local/sbin/zmb-root-map
+    if [ "${ZMB_HARDENING:-base}" != off ]; then
+        /usr/local/sbin/zmb-harden --level "${ZMB_HARDENING:-base}" --yes
+    fi
 }
 
 #### Sysvol sync of a samba DC joined to a Windows domain ####

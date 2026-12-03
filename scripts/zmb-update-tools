@@ -1,0 +1,50 @@
+#!/bin/bash
+# zmb-update-tools: brings the zamba tools of the current toolbox into an
+# existing zmb-ad, zmb-ad-join, zmb-member or zmb-cups container and sets up
+# the root mapping (zmb-root-map). The hardening is only checked, unless
+# --harden LEVEL is given.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/zmb-update-tools CTID [--harden base|strict]
+#
+# Pushed to /usr/local/sbin: zmb-root-map, zmb-harden, and on DCs also
+# zmb-ad-takeover and /usr/bin/create-service-account.
+
+set -euo pipefail
+
+if [ $# -ne 1 ] && { [ $# -ne 3 ] || [ "$2" != --harden ]; }; then
+  echo "usage: $0 CTID [--harden base|strict]" >&2
+  exit 2
+fi
+ctid=$1
+harden=${3:-}
+case $harden in ""|base|strict) ;; *) echo "unknown level: $harden" >&2; exit 2 ;; esac
+
+cd "$(dirname "$0")/.."
+
+role=$(pct exec "$ctid" -- testparm -s --parameter-name="server role" 2> /dev/null || true)
+security=$(pct exec "$ctid" -- testparm -s --parameter-name="security" 2> /dev/null || true)
+if [[ $role == *"domain controller"* ]]; then
+  dc=1
+elif [[ ${security^^} == ADS ]]; then
+  dc=0
+else
+  echo "container $ctid is neither a samba AD DC nor a domain member" >&2
+  exit 1
+fi
+
+pct push "$ctid" scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750
+pct push "$ctid" scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
+if [ $dc -eq 1 ]; then
+  pct push "$ctid" scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
+  pct push "$ctid" scripts/create-service-account /usr/bin/create-service-account --perms 0755
+fi
+echo "tools pushed to container $ctid"
+
+pct exec "$ctid" -- /usr/local/sbin/zmb-root-map
+if [ -n "$harden" ]; then
+  pct exec "$ctid" -- /usr/local/sbin/zmb-harden --level "$harden" --yes
+else
+  pct exec "$ctid" -- /usr/local/sbin/zmb-harden --check || \
+    echo "to apply: pct exec $ctid -- zmb-harden --level base   (or: $0 $ctid --harden base)"
+fi
