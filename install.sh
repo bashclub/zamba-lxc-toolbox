@@ -224,6 +224,7 @@ done
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]]; then
   pct push $LXC_NBR scripts/zmb-ad_auto-map-root.sh /root/zmb-ad_auto-map-root.sh
   pct push $LXC_NBR scripts/create-service-account /usr/bin/create-service-account
+  pct push $LXC_NBR scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
 fi
 
 pct exec $LXC_NBR -- sed -i "s,\${service},${service}," /root/zamba.conf

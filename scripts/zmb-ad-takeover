@@ -1,0 +1,241 @@
+#!/bin/bash
+# zmb-ad-takeover: moves all seven FSMO roles of the domain to this samba DC,
+# e.g. to take over from a Windows DC after zmb-ad-join.
+# Supports domain/forest functional levels 2008_R2 up to 2016.
+#
+# usage: zmb-ad-takeover [--check] [--fix-level] [--seize [--yes]]
+#   --check      only run the checks and show who holds which role
+#   --fix-level  if this DC runs at a lower functional level than the domain,
+#                set "ad dc functional level" in smb.conf and restart samba
+#   --seize      seize roles whose transfer failed. ONLY if the old owner is
+#                switched off for good and never comes back to the network.
+#   --yes        do not ask before seizing
+#
+# Authenticates with the administrator keytab /root/admin.keytab.
+# Roles held by a DC that no longer exists (e.g. a forcibly removed Windows
+# DC) cannot be transferred: the DNS partition roles are then seized
+# automatically, the other roles only with --seize.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -uo pipefail
+
+SAM=/var/lib/samba/private/sam.ldb
+SMB_CONF=/etc/samba/smb.conf
+KEYTAB=/root/admin.keytab
+ROLES=(schema naming pdc rid infrastructure domaindns forestdns)
+
+check_only=0 fix_level=0 seize=0 yes=0
+for arg in "$@"; do
+  case $arg in
+    --check) check_only=1 ;;
+    --fix-level) fix_level=1 ;;
+    --seize) seize=1 ;;
+    --yes) yes=1 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+# values of one attribute from the local database: unfolds LDIF lines and
+# decodes base64 values (deleted objects have a line break in their DN)
+ldb_attr () { # BASE ATTR
+  local line
+  ldbsearch -H "$SAM" --cross-ncs -s base -b "$1" "$2" 2> /dev/null \
+    | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n //g' \
+    | while IFS= read -r line; do
+        shopt -s nocasematch
+        case $line in
+          "$2:: "*) printf '%s' "${line#*:: }" | base64 -d | tr '\n' ' '; echo ;;
+          "$2: "*) printf '%s\n' "${line#*: }" ;;
+        esac
+      done
+}
+
+level_name () {
+  case $1 in
+    0) echo 2000 ;; 2) echo 2003 ;; 3) echo 2008 ;; 4) echo 2008_R2 ;;
+    5) echo 2012 ;; 6) echo 2012_R2 ;; 7) echo 2016 ;; 10) echo 2025 ;;
+    *) echo "unknown ($1)" ;;
+  esac
+}
+
+role_dn () {
+  case $1 in
+    schema) echo "CN=Schema,CN=Configuration,$forest_dn" ;;
+    naming) echo "CN=Partitions,CN=Configuration,$forest_dn" ;;
+    pdc) echo "$domain_dn" ;;
+    rid) echo "CN=RID Manager\$,CN=System,$domain_dn" ;;
+    infrastructure) echo "CN=Infrastructure,$domain_dn" ;;
+    domaindns) echo "CN=Infrastructure,DC=DomainDnsZones,$domain_dn" ;;
+    forestdns) echo "CN=Infrastructure,DC=ForestDnsZones,$forest_dn" ;;
+  esac
+}
+
+# owner state of a role: me | missing | orphan | host name of the owner
+role_state () {
+  local owner server host
+  owner=$(ldb_attr "$(role_dn "$1")" fSMORoleOwner | head -n1)
+  if [ -z "$owner" ]; then echo missing; return; fi
+  if [ "${owner,,}" = "${my_dn,,}" ]; then echo me; return; fi
+  if [[ $owner == *DEL:* ]]; then echo orphan; return; fi
+  server=${owner#CN=NTDS Settings,}
+  host=$(ldb_attr "$server" dNSHostName | head -n1)
+  if [ -z "$host" ]; then echo orphan; return; fi
+  echo "$host"
+}
+
+show_roles () {
+  local r
+  for r in "${ROLES[@]}"; do
+    printf '  %-15s %s\n' "$r" "$(role_state "$r")"
+  done
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+systemctl is-active -q samba-ad-dc || die "samba-ad-dc is not running"
+
+domain_dn=$(ldb_attr "" defaultNamingContext)
+forest_dn=$(ldb_attr "" rootDomainNamingContext)
+my_dn=$(ldb_attr "" dsServiceName)
+[ -n "$domain_dn" ] && [ -n "$my_dn" ] || die "cannot read $SAM: this is no samba AD DC"
+
+# --- functional levels -------------------------------------------------------
+dom_level=$(ldb_attr "" domainFunctionality)
+forest_level=$(ldb_attr "" forestFunctionality)
+dc_level=$(ldb_attr "" domainControllerFunctionality)
+say INFO "functional level: domain $(level_name "$dom_level"), forest $(level_name "$forest_level"), this DC $(level_name "$dc_level")"
+
+if [ "$dom_level" -gt 7 ] || [ "$forest_level" -gt 7 ]; then
+  die "samba supports functional levels up to 2016: this domain cannot be taken over by samba"
+fi
+if [ "$dc_level" -lt "$dom_level" ]; then
+  want=$(level_name "$dom_level")
+  if [ $fix_level -eq 0 ]; then
+    die "this DC runs at level $(level_name "$dc_level"), below the domain level $want. Windows DCs and samba refuse such a DC as role owner. Run again with --fix-level (sets \"ad dc functional level = $want\" in $SMB_CONF and restarts samba-ad-dc)"
+  fi
+  say INFO "setting \"ad dc functional level = $want\" in $SMB_CONF"
+  if grep -qiE '^[[:space:]]*ad dc functional level[[:space:]]*=' "$SMB_CONF"; then
+    sed -i -E "s/^[[:space:]]*ad dc functional level[[:space:]]*=.*/\tad dc functional level = $want/I" "$SMB_CONF"
+  else
+    sed -i "/^\[global\]/a \\\tad dc functional level = $want" "$SMB_CONF"
+  fi
+  systemctl restart samba-ad-dc
+  for _ in $(seq 1 30); do
+    sleep 2
+    dc_level=$(ldb_attr "" domainControllerFunctionality)
+    [ "${dc_level:-0}" -ge "$dom_level" ] && break
+  done
+  [ "${dc_level:-0}" -ge "$dom_level" ] || die "this DC still runs at level $(level_name "${dc_level:-0}") after the restart"
+  say OK "this DC now runs at level $(level_name "$dc_level")"
+fi
+
+# --- kerberos ----------------------------------------------------------------
+[ -s "$KEYTAB" ] || die "$KEYTAB is missing (created by zmb-ad_auto-map-root.sh)"
+ccache=$(mktemp)
+trap 'kdestroy -q 2> /dev/null; rm -f "$ccache"' EXIT
+export KRB5CCNAME="FILE:$ccache"
+principal=$(klist -k "$KEYTAB" 2> /dev/null | awk 'NR > 3 { print $2; exit }')
+kinit -k -t "$KEYTAB" "$principal" || die "kinit with $KEYTAB failed"
+
+# --- replication -------------------------------------------------------------
+if ! repl=$(samba-tool drs showrepl --summary 2>&1); then
+  printf '%s\n' "$repl" >&2
+  die "replication of this DC has errors: fix them first (samba-tool drs showrepl)"
+fi
+say OK "replication: $(printf '%s' "$repl" | tail -n1)"
+
+# --- DNS partitions ----------------------------------------------------------
+for r in domaindns forestdns; do
+  if [ "$(role_state $r)" = missing ]; then
+    say WARN "$r: no $(role_dn $r) here. Is the DNS of the old DC AD-integrated and replicated? The role is skipped."
+  fi
+done
+
+say INFO "role owners now:"
+show_roles
+if [ $check_only -eq 1 ]; then
+  exit 0
+fi
+
+# take the newest sysvol of the Windows DC before this DC becomes PDC
+if [ "$(role_state pdc)" != me ] && [ -x /usr/local/bin/sysvol-sync ] && systemctl -q is-enabled sysvol-sync.timer 2> /dev/null; then
+  say INFO "last sysvol sync from the old DC"
+  /usr/local/bin/sysvol-sync || say WARN "sysvol sync failed: check the GPOs after the takeover"
+fi
+
+# --- transfer ----------------------------------------------------------------
+failed=()
+for r in "${ROLES[@]}"; do
+  state=$(role_state "$r")
+  case $state in
+    me|missing) continue ;;
+    orphan)
+      if [[ $r == *dns ]]; then
+        # the owner was removed: nobody can hand over this role
+        say INFO "$r: owner does not exist any more, seizing"
+        samba-tool fsmo seize --role="$r" --force --use-kerberos=required > /dev/null 2>&1
+      else
+        say WARN "$r: owner does not exist any more, needs --seize"
+      fi ;;
+    *)
+      say INFO "$r: transferring from $state"
+      samba-tool fsmo transfer --role="$r" --use-kerberos=required 2>&1 | sed 's/^/    /'
+      if [[ $r == *dns ]] && [ "$(role_state "$r")" != me ]; then
+        # samba-tool fails on these roles with some Windows DCs (LDAP error
+        # 16/50/53): set the owner on the old DC, like ADSI Edit or
+        # Microsoft's fixfsmo.vbs, and replicate it here
+        say INFO "$r: setting fSMORoleOwner on $state"
+        printf 'dn: %s\nchangetype: modify\nreplace: fSMORoleOwner\nfSMORoleOwner: %s\n' "$(role_dn "$r")" "$my_dn" \
+          | ldbmodify -H "ldap://$state" --use-kerberos=required 2>&1 | sed 's/^/    /'
+        part=$(role_dn "$r"); part=${part#CN=Infrastructure,}
+        samba-tool drs replicate "$(hostname -s)" "$state" "$part" --use-kerberos=required 2>&1 | sed 's/^/    /'
+      fi ;;
+  esac
+  if [ "$(role_state "$r")" != me ]; then
+    failed+=("$r")
+  fi
+done
+
+# --- seize what is left ------------------------------------------------------
+if [ ${#failed[@]} -gt 0 ] && [ $seize -eq 1 ]; then
+  say WARN "seizing ${failed[*]}. The old owner must NEVER come back to the network after this."
+  if [ $yes -eq 0 ]; then
+    read -r -p "Type SEIZE to go on: " answer
+    [ "$answer" = SEIZE ] || die "aborted, nothing seized"
+  fi
+  still=()
+  for r in "${failed[@]}"; do
+    samba-tool fsmo seize --role="$r" --force --use-kerberos=required 2>&1 | sed 's/^/    /'
+    [ "$(role_state "$r")" = me ] || still+=("$r")
+  done
+  failed=("${still[@]}")
+fi
+
+say INFO "role owners now:"
+show_roles
+
+if [ "$(role_state pdc)" = me ] && systemctl -q is-enabled sysvol-sync.timer 2> /dev/null; then
+  # from now on GPOs are edited on this DC (the PDC): the old DC must not
+  # overwrite them any more
+  systemctl disable --now sysvol-sync.timer
+  say OK "sysvol-sync.timer disabled: the sysvol of this DC is the master now"
+fi
+
+if [ ${#failed[@]} -gt 0 ]; then
+  say ERROR "not moved: ${failed[*]}"
+  echo "  Check replication and the old DC; if it is switched off for good: $0 --seize" >&2
+  exit 1
+fi
+
+say OK "this DC holds all roles"
+cat << 'EOF'
+Next steps:
+  1. Point DHCP (DNS servers) and clients to this DC.
+  2. Demote the old Windows DC regularly (Server Manager or
+     Uninstall-ADDSDomainController). If it is gone without demotion:
+       samba-tool domain demote --remove-other-dead-server=OLD-DC-NAME
+  3. Check the GPOs (samba-tool gpo listall) and samba-tool dbcheck.
+EOF

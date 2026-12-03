@@ -80,7 +80,28 @@ EOF
 systemctl daemon-reload
 
 echo -e "$ZMB_ADMIN_PASS" | kinit -V $ZMB_ADMIN_USER
-samba-tool domain join $ZMB_REALM DC --use-kerberos=required --backend-store=mdb
+# samba runs at 2008_R2 unless told otherwise: a DC below the domain level
+# can join, but cannot take over the FSMO roles (zmb-ad-takeover)
+dom_level=$(ldapsearch -x -LLL -H "ldap://$LXC_DNS" -s base -b "" domainFunctionality | awk '/^domainFunctionality:/ { print $2 }')
+case ${dom_level:-} in
+  ""|[0-4]) ad_dc_level="" ;;
+  5) ad_dc_level=2012 ;;
+  6) ad_dc_level=2012_R2 ;;
+  7) ad_dc_level=2016 ;;
+  *) echo "The domain runs at functional level $dom_level (above 2016): samba cannot join it as DC." >&2
+     exit 1 ;;
+esac
+join_opts=()
+if [ -n "$ad_dc_level" ]; then
+  echo "Domain functional level $ad_dc_level: joining with ad dc functional level = $ad_dc_level"
+  join_opts=(--option="ad dc functional level = $ad_dc_level")
+fi
+
+samba-tool domain join $ZMB_REALM DC --use-kerberos=required --backend-store=mdb "${join_opts[@]}"
+
+if [ -n "$ad_dc_level" ] && ! grep -qiE '^[[:space:]]*ad dc functional level' /etc/samba/smb.conf; then
+  sed -i "/^\[global\]/a \\\tad dc functional level = $ad_dc_level" /etc/samba/smb.conf
+fi
 
 
 rm /etc/krb5.conf
