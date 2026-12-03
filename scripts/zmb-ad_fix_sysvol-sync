@@ -1,31 +1,51 @@
 #!/bin/bash
-cat << 'EOF' > /usr/local/bin/sysvol-sync
-#!/bin/bash
+# Replaces the sysvol sync of an existing zmb-ad-join container with the one
+# the installer sets up now (/usr/local/bin/sysvol-sync and sysvol-sync.timer).
+# The old cron job mirrored the whole share and deleted the local folder of the
+# realm, if Windows writes it in a different case, or emptied the local sysvol,
+# if the share was not mounted.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/zmb-ad_fix_sysvol-sync CTID [//WINDOWS-DC/sysvol]
+# Without the second argument the share is taken from /etc/fstab or from the
+# old /usr/local/bin/sysvol-sync of the container.
 
-rc=0
+set -euo pipefail
 
-if /usr/bin/mount | grep "/mnt/sysvol" > /dev/null 2>&1 ; then
-	/usr/bin/umount /mnt/sysvol
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+  echo "usage: $0 CTID [//WINDOWS-DC/sysvol]" >&2
+  exit 2
+fi
+ctid=$1
+source=${2:-}
+
+cd "$(dirname "$0")/.."
+pct push "$ctid" src/functions.sh /root/zamba-functions.sh
+
+pct exec "$ctid" -- bash -s "$source" <<'INNER'
+set -euo pipefail
+source /root/zamba-functions.sh
+rm -f /root/zamba-functions.sh
+
+SYSVOL_SOURCE=$1
+if [ -z "$SYSVOL_SOURCE" ]; then
+  for f in /etc/fstab /usr/local/bin/sysvol-sync /etc/default/sysvol-sync; do
+    if [ -f "$f" ]; then
+      SYSVOL_SOURCE=$(grep -oE '//[^[:space:]]+/sysvol' "$f" | head -n1 || true)
+      [ -n "$SYSVOL_SOURCE" ] && break
+    fi
+  done
+fi
+if [ -z "$SYSVOL_SOURCE" ]; then
+  echo "Cannot find the sysvol share of the Windows DC, give it as second argument: //WINDOWS-DC/sysvol" >&2
+  exit 1
+fi
+if [ ! -s /root/.smbcredentials ]; then
+  echo "/root/.smbcredentials is missing: this container is no zmb-ad-join." >&2
+  exit 1
 fi
 
-/usr/bin/mount -t cifs //192.168.55.221/sysvol /mnt/sysvol -o credentials=/root/.smbcredentials
-
-if [ -d /mnt/sysvol/$(hostname -d) ]; then
-	/usr/bin/rsync -XAavz --delete-after /mnt/sysvol/ /var/lib/samba/sysvol > /dev/null 2>&1
-else
-	rc=1
-fi
-
-if ! /usr/bin/samba-tool ntacl sysvolcheck > /dev/null 2>&1 ; then
-	/usr/bin/samba-tool ntacl sysvolreset
-fi
-
-exit $rc
-EOF
-
-cat << EOF > /etc/cron.d/sysvol-sync 
-*/15 * * * * root /usr/local/bin/sysvol-sync
-EOF
-
-sed -i '\|/mnt/sysvol|d' /etc/fstab
-
+echo "Sysvol source: $SYSVOL_SOURCE"
+inst_sysvol_sync
+echo "sysvol-sync installed: /usr/local/bin/sysvol-sync, settings in /etc/default/sysvol-sync, runs every 15 minutes (systemctl list-timers sysvol-sync.timer)"
+INNER

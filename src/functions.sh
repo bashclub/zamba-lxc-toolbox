@@ -216,6 +216,115 @@ EOF
 EOF
 }
 
+#### Sysvol sync of a samba DC joined to a Windows domain ####
+# Mirrors the folder of the realm in the sysvol share of a Windows DC to the
+# local sysvol, every 15 minutes (sysvol-sync.timer).
+# Uses SYSVOL_SOURCE (default: //$LXC_DNS/sysvol). The realm is read from
+# /etc/samba/smb.conf at runtime, unless REALM is set in /etc/default/sysvol-sync.
+inst_sysvol_sync() {
+    cat << EOF > /etc/default/sysvol-sync
+# Settings of /usr/local/bin/sysvol-sync
+SOURCE=${SYSVOL_SOURCE:-//${LXC_DNS}/sysvol}
+MNT=/mnt/sysvol
+CREDENTIALS=/root/.smbcredentials
+# realm of the domain, empty: read from /etc/samba/smb.conf
+REALM=
+EOF
+
+    cat << 'EOF' > /usr/local/bin/sysvol-sync
+#!/bin/bash
+# Mirrors the sysvol folder of the realm from a Windows DC to this samba DC.
+# Stops without touching the local sysvol, if the share is not mounted or the
+# source does not look like a sysvol (no folder Policies).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -euo pipefail
+. /etc/default/sysvol-sync
+
+die () {
+  echo "sysvol-sync: $*" >&2
+  exit 1
+}
+
+exec 9> /run/sysvol-sync.lock
+if ! flock -n 9; then
+  echo "sysvol-sync: another sync is running, skipping" >&2
+  exit 0
+fi
+
+realm=${REALM:-$(awk -F '=' '/^[[:space:]]*realm[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' /etc/samba/smb.conf)}
+[ -n "$realm" ] || die "no realm in /etc/samba/smb.conf and none in /etc/default/sysvol-sync"
+
+if ! mountpoint -q "$MNT"; then
+  mkdir -p "$MNT"
+  mount -t cifs "$SOURCE" "$MNT" -o "ro,credentials=$CREDENTIALS" \
+    || die "cannot mount $SOURCE on $MNT, local sysvol left unchanged"
+fi
+
+# Windows keeps the case of the domain name given at the first promotion
+# (e.g. EXAMPLE.LOCAL), samba always uses lower case
+src=$(timeout 60 find "$MNT" -mindepth 1 -maxdepth 1 -type d -iname "$realm" -print -quit) \
+  || die "cannot read $MNT, local sysvol left unchanged"
+[ -n "$src" ] || die "no folder $realm in $SOURCE, local sysvol left unchanged"
+if [ ! -d "$src/Policies" ]; then
+  if [ -n "$(find "$src" -mindepth 1 -maxdepth 1 -type d -iname Policies -print -quit)" ]; then
+    die "$src has its Policies folder in a different case, samba needs \"Policies\": local sysvol left unchanged"
+  fi
+  die "no folder Policies in $src, local sysvol left unchanged"
+fi
+
+dst=/var/lib/samba/sysvol/${realm,,}
+mkdir -p "$dst"
+# no -X/-A: CIFS does not show the NT ACLs, sysvolreset sets them below
+rc=0
+rsync -rlt --delete-after --exclude=.DS_Store "$src/" "$dst/" || rc=$?
+# 24: files vanished on the source during the sync, the next run takes them
+[ "$rc" -eq 24 ] && rc=0
+
+# also after a partial sync: the files copied need their ACLs
+if ! samba-tool ntacl sysvolcheck > /dev/null 2>&1 ; then
+  samba-tool ntacl sysvolreset || rc=1
+fi
+exit "$rc"
+EOF
+    chmod 0750 /usr/local/bin/sysvol-sync
+
+    cat << EOF > /etc/systemd/system/sysvol-sync.service
+[Unit]
+Description=Mirror the sysvol of the Windows DC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sysvol-sync
+TimeoutStartSec=30min
+EOF
+
+    cat << EOF > /etc/systemd/system/sysvol-sync.timer
+[Unit]
+Description=Mirror the sysvol of the Windows DC every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    # replaced by the timer: the old cron job and the mount at boot
+    rm -f /etc/cron.d/sysvol-sync
+    sed -i '\|[[:space:]]/mnt/sysvol[[:space:]]|d' /etc/fstab
+    chmod 600 /root/.smbcredentials 2> /dev/null || true
+
+    systemctl daemon-reload
+    # a failed first sync must not stop the setup of the DC: the timer retries
+    if ! /usr/local/bin/sysvol-sync; then
+        echo "WARNING: first sysvol sync failed, sysvol-sync.timer retries every 15 minutes (journalctl -u sysvol-sync)" >&2
+    fi
+    systemctl enable --now sysvol-sync.timer
+}
+
 #### Find a Checkmk release ####
 # Prints "VERSION FILE SHA256" of a checkmk release for this Debian release.
 # First parameter is the edition (community, pro, ultimate, ultimatemt - legacy names like raw are accepted)
