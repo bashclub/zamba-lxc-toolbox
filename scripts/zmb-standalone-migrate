@@ -1,0 +1,367 @@
+#!/bin/bash
+# zmb-standalone-migrate: brings an existing zmb-standalone container to the
+# rights model of the current installer (6079ad0 and later).
+#
+# Old containers ignored the POSIX rights (acl_xattr:ignore system acls) and
+# kept the shares at 770 admin:root, so the kernel locked every other user
+# out, whatever the Windows ACL said. The NT ACLs of their folders grant
+# "Everyone" full access (a default of that mode): the only protection was the
+# POSIX gate at the share root. This script
+#   - saves registry, POSIX ACLs and NT ACLs to /var/backups/zmb-standalone-migrate
+#   - switches samba to the new model: NT ACLs mapped onto POSIX ACLs, admin
+#     group smbadmins as BUILTIN\Administrators (admin users, share and
+#     account management), registry shares, no unix password sync
+#   - sets every NT ACL again through samba, so the POSIX rights follow it.
+#     Explicit entries for users and groups are kept. Broad entries (Everyone,
+#     Authenticated Users, Users) are replaced by the users and groups that
+#     could pass the POSIX gate of the share root before, so nobody gets
+#     access who had none. Every replacement is logged.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/zmb-standalone-migrate CTID [--check] [--samfscon] [--remove-cockpit] [--harden base|strict]
+#     --check           only show what would be done
+#     --samfscon        also install the SAMFSCON web console (https://IP:8444)
+#     --remove-cockpit  remove cockpit and the 45drives repository
+#     --harden LEVEL    apply zmb-harden (default: only check)
+# Take a snapshot of the container first (pct snapshot CTID pre-migrate).
+
+set -euo pipefail
+
+usage () { sed -n '23,28p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 1 ] || usage
+ctid=$1; shift
+check=0 samfscon=0 cockpit=0 harden=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check=1 ;;
+    --samfscon) samfscon=1 ;;
+    --remove-cockpit) cockpit=1 ;;
+    --harden) harden=${2:-}; shift; case $harden in base|strict) ;; *) usage ;; esac ;;
+    *) usage ;;
+  esac
+  shift
+done
+
+cd "$(dirname "$0")/.."
+pct push "$ctid" src/functions.sh /root/zamba-functions.sh
+pct push "$ctid" scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
+
+pct exec "$ctid" -- bash -s "$check" "$samfscon" "$cockpit" "$harden" << 'INNER'
+set -euo pipefail
+check=$1 samfscon=$2 cockpit=$3 harden=$4
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+# shellcheck disable=SC1091
+source /root/zamba-functions.sh
+rm -f /root/zamba-functions.sh
+# shellcheck disable=SC1091
+[ -f /root/zamba.conf ] && source /root/zamba.conf
+# shellcheck disable=SC1091
+[ -f /root/constants-service.conf ] && source /root/constants-service.conf
+
+[[ $(testparm -s --parameter-name="server role" 2> /dev/null) == *standalone* ]] || die "this container is no standalone samba server"
+ADMIN=${ZMB_ADMIN_USER:-}
+ADMIN=${ADMIN,,}
+GROUP=${ZMB_ADMIN_GROUP:-smbadmins}
+[ -n "$ADMIN" ] && id "$ADMIN" > /dev/null 2>&1 || die "admin user \"$ADMIN\" (ZMB_ADMIN_USER in /root/zamba.conf) not found"
+NTACL_NAME=$(testparm -s --parameter-name="acl_xattr:security_acl_name" 2> /dev/null || true)
+NTACL_NAME=${NTACL_NAME:-security.NTACL}
+
+# shares and their paths
+shares=()
+while read -r s; do
+  case ${s,,} in global|ipc\$|print\$|printers|homes|"") continue ;; esac
+  p=$(net conf getparm "$s" path 2> /dev/null || true)
+  [ -n "$p" ] && [ -d "$p" ] && shares+=("$s=$p")
+done < <(net conf listshares 2> /dev/null)
+[ ${#shares[@]} -gt 0 ] || die "no shares with a path in the registry (net conf listshares)"
+
+ignore=$(net conf getparm global "acl_xattr:ignore system acls" 2> /dev/null || true)
+admin_users=$(net conf getparm global "admin users" 2> /dev/null || true)
+guest_shares=$(for s in "${shares[@]}"; do n=${s%%=*}; if [[ $(net conf getparm "$n" "guest ok" 2> /dev/null) == [Yy]* ]]; then echo "$n"; fi; done)
+
+say INFO "admin user $ADMIN, admin group $GROUP, NT ACLs in $NTACL_NAME"
+for s in "${shares[@]}"; do
+  p=${s#*=}
+  say INFO "share ${s%%=*}: $p ($(stat -c '%A %U:%G' "$p"), $(find "$p" -xdev | wc -l) files and folders)"
+done
+[ -n "$guest_shares" ] && say WARN "guest shares: $(echo "$guest_shares" | tr '\n' ' ')- guest access stays (map to guest and restrict anonymous are not changed)"
+if [ "${ignore,,}" != yes ] && [ "$admin_users" = "@$GROUP" ]; then
+  say OK "already migrated"
+  exit 0
+fi
+
+PY=$(mktemp /root/.zmb-migrate.XXXXXX.py)
+trap 'rm -f "$PY"' EXIT
+cat > "$PY" << 'PYEOF'
+# dump|restore|apply STATE SHARE=PATH...
+import base64, json, os, subprocess, sys
+from samba.samba3 import param as s3param
+from samba.ndr import ndr_unpack, ndr_pack
+from samba.dcerpc import security, xattr
+
+mode, state, shares = sys.argv[1], sys.argv[2], dict(s.split("=", 1) for s in sys.argv[3:])
+name = os.environ.get("NTACL_NAME", "security.NTACL")
+lp = s3param.get_context()
+lp.load("/etc/samba/smb.conf")
+
+
+def walk(path):
+    yield path
+    for root, dirs, files in os.walk(path):
+        for n in dirs + files:
+            p = os.path.join(root, n)
+            if not os.path.islink(p):
+                yield p
+
+
+def stored_sd(p):
+    try:
+        nt = ndr_unpack(xattr.NTACL, os.getxattr(p, name, follow_symlinks=False))
+    except OSError:
+        return None
+    sd = nt.info if nt.version == 1 else nt.info.sd
+    return ndr_unpack(security.descriptor, ndr_pack(sd))
+
+
+if mode == "dump":
+    out = {}
+    for share, path in shares.items():
+        for p in walk(path):
+            try:
+                out[p] = base64.b64encode(os.getxattr(p, name, follow_symlinks=False)).decode()
+            except OSError:
+                pass
+    with open(state, "w") as f:
+        json.dump(out, f)
+    print(f"{len(out)} NT ACLs saved")
+    sys.exit(0)
+
+if mode == "restore":
+    saved = json.load(open(state))
+    for share, path in shares.items():
+        for p in walk(path):
+            if p in saved:
+                os.setxattr(p, name, base64.b64decode(saved[p]), follow_symlinks=False)
+            else:
+                # written by the migration: away with it
+                try:
+                    os.removexattr(p, name, follow_symlinks=False)
+                except OSError:
+                    pass
+    print(f"{len(saved)} NT ACLs restored")
+    sys.exit(0)
+
+# --- apply -------------------------------------------------------------------
+from samba import credentials
+from samba.samba3 import passdb
+from samba.samba3 import libsmb_samba_internal as libsmb
+
+passdb.set_smb_config("/etc/samba/smb.conf")
+pdb = passdb.PDB(lp.get("passdb backend") or "tdbsam")
+saved = json.load(open(state))
+BROAD = {security.SID_WORLD, security.SID_NT_AUTHENTICATED_USERS, security.SID_BUILTIN_USERS}
+ADMINS = security.dom_sid(security.SID_BUILTIN_ADMINISTRATORS)
+
+
+def uid_sid(uid):
+    try:
+        return str(pdb.uid_to_sid(uid))
+    except Exception:
+        return f"S-1-22-1-{uid}"
+
+
+def gid_sid(gid):
+    try:
+        return str(pdb.gid_to_sid(gid))
+    except Exception:
+        return f"S-1-22-2-{gid}"
+
+
+def gate(path):
+    """SIDs that could pass the POSIX rights of the share root before; None: everybody."""
+    acl = subprocess.run(["getfacl", "-n", "-p", "-E", "-c", path], capture_output=True, text=True, check=True).stdout
+    st = os.stat(path)
+    entries = [l.split(":") for l in acl.splitlines() if l and not l.startswith("#")]
+    mask = next((e[2] for e in entries if e[0] == "mask"), "rwx")
+    sids = set()
+    for kind, qual, perm in entries:
+        x = "x" in perm and (kind in ("other",) or (kind == "user" and not qual) or "x" in mask)
+        if not x:
+            continue
+        if kind == "other":
+            return None
+        if kind == "user":
+            uid = int(qual) if qual else st.st_uid
+            if uid != 0:
+                sids.add(uid_sid(uid))
+        elif kind == "group":
+            gid = int(qual) if qual else st.st_gid
+            if gid != 0:
+                sids.add(gid_sid(gid))
+    return sids
+
+
+creds = credentials.Credentials()
+creds.guess(lp)
+creds.set_username(os.environ["MIG_USER"])
+creds.set_password(os.environ["MIG_PASS"])
+creds.set_kerberos_state(credentials.DONT_USE_KERBEROS)
+F = security.SECINFO_OWNER | security.SECINFO_GROUP | security.SECINFO_DACL
+ok = bad = replaced = 0
+for share, path in shares.items():
+    conn = libsmb.Conn("127.0.0.1", share, lp, creds)
+    g = gate(path)
+    print(f"share {share}: " + ("open for everybody before, broad entries stay" if g is None
+          else "broad entries become: " + (", ".join(sorted(g)) or "(nobody but the admins)")))
+    for p in walk(path):
+        rel = os.path.relpath(p, path)
+        rel = "" if rel == "." else rel.replace("/", "\\")
+        try:
+            if os.environ.get("ZMB_MIGRATE_TEST_FAIL") == p:
+                raise RuntimeError("test failure")
+            if p in saved:
+                nt = ndr_unpack(xattr.NTACL, base64.b64decode(saved[p]))
+                sd = ndr_unpack(security.descriptor, ndr_pack(nt.info if nt.version == 1 else nt.info.sd))
+            else:
+                sd = conn.get_acl(rel, F, security.SEC_FLAG_MAXIMUM_ALLOWED)
+            if g is not None and sd.dacl is not None:
+                for broad in sorted(BROAD):
+                    # copies: dacl_del frees the ACE objects
+                    old = [(a.type, a.flags, a.access_mask) for a in sd.dacl.aces if str(a.trustee) == broad]
+                    if not any(t == security.SEC_ACE_TYPE_ACCESS_ALLOWED for t, _, _ in old):
+                        continue
+                    sd.dacl_del(security.dom_sid(broad))
+                    for t, fl, mask in old:
+                        if t == security.SEC_ACE_TYPE_ACCESS_ALLOWED:
+                            replaced += 1
+                            print(f"  {p}: {broad} replaced", file=sys.stderr)
+                            sids = sorted(g)
+                        else:
+                            sids = [broad]
+                        for sid in sids:
+                            n = security.ace()
+                            n.type, n.flags, n.access_mask = t, fl, mask
+                            n.trustee = security.dom_sid(sid)
+                            sd.dacl_add(n)
+                if rel == "" and not any(a.trustee == ADMINS for a in sd.dacl.aces):
+                    n = security.ace()
+                    n.type, n.access_mask = security.SEC_ACE_TYPE_ACCESS_ALLOWED, security.SEC_FILE_ALL | security.SEC_STD_ALL
+                    n.flags = security.SEC_ACE_FLAG_OBJECT_INHERIT | security.SEC_ACE_FLAG_CONTAINER_INHERIT
+                    n.trustee = ADMINS
+                    sd.dacl_add(n)
+            conn.set_acl(rel, sd, F)
+            ok += 1
+        except Exception as e:
+            bad += 1
+            print(f"FAILED {p}: {e}", file=sys.stderr)
+print(f"{ok} ACLs set, {replaced} broad entries replaced, {bad} failed")
+sys.exit(1 if bad else 0)
+PYEOF
+
+if [ "$check" = 1 ]; then
+  for s in "${shares[@]}"; do
+    p=${s#*=}
+    say INFO "share ${s%%=*}: POSIX gate of the share root: $(getfacl -p -c "$p" 2> /dev/null | tr '\n' ' ')"
+  done
+  say INFO "check only: nothing changed. Without --check the NT ACLs are set again (see the header of this script)."
+  exit 0
+fi
+
+# --- backup ----------------------------------------------------------------------
+backup=/var/backups/zmb-standalone-migrate/$(date +%Y%m%d-%H%M%S)
+install -d -m 0700 "$backup"
+net conf list > "$backup/registry.conf"
+cp -a /etc/samba/smb.conf "$backup/smb.conf"
+for s in "${shares[@]}"; do
+  getfacl -R -p "${s#*=}" > "$backup/posix-acl-${s%%=*}.txt" 2> /dev/null || true
+done
+NTACL_NAME=$NTACL_NAME python3 "$PY" dump "$backup/ntacl.json" "${shares[@]}" 2> /dev/null
+cat > "$backup/RESTORE" << EOF
+Restore the state before zmb-standalone-migrate:
+  net conf drop && net conf import $backup/registry.conf && cp $backup/smb.conf /etc/samba/smb.conf
+  setfacl --restore=$backup/posix-acl-SHARE.txt     (for every share)
+  the NT ACLs ($NTACL_NAME) are in ntacl.json, base64 per path
+  systemctl restart smbd
+EOF
+say OK "backup in $backup"
+
+# --- samba configuration ---------------------------------------------------------
+if ! grep -qiE '^[[:space:]]*registry shares' /etc/samba/smb.conf; then
+  sed -i '/^\[global\]/a \\tregistry shares = yes' /etc/samba/smb.conf
+fi
+net conf delparm global "acl_xattr:ignore system acls" 2> /dev/null || true
+for kv in "map acl inherit=yes" "inherit acls=yes" "admin users=@$GROUP" "unix password sync=no" \
+          "add user script=/usr/sbin/useradd --no-create-home --shell /usr/sbin/nologin %u" \
+          "delete user script=/usr/sbin/userdel %u" "add group script=/usr/sbin/groupadd %g" \
+          "delete group script=/usr/sbin/groupdel %g" "add user to group script=/usr/sbin/usermod -aG %g %u" \
+          "delete user from group script=/usr/bin/gpasswd -d %u %g" "set primary group script=/usr/sbin/usermod -g %g %u"; do
+  net conf setparm global "${kv%%=*}" "${kv#*=}"
+done
+for k in "passwd program" "passwd chat" "pam password change" "log level"; do
+  net conf delparm global "$k" 2> /dev/null || true
+done
+if [ -z "$guest_shares" ]; then
+  net conf setparm global "map to guest" never
+  net conf setparm global "restrict anonymous" 2
+fi
+say OK "samba: NT ACLs mapped onto POSIX ACLs, admin users @$GROUP, registry shares"
+
+groupadd -f "$GROUP"
+usermod -aG "$GROUP" "$ADMIN"
+if ! net groupmap list sid=S-1-5-32-544 2> /dev/null | grep -q .; then
+  net groupmap add sid=S-1-5-32-544 unixgroup="$GROUP" type=builtin ntgroup=Administrators > /dev/null
+fi
+net sam rights grant 'BUILTIN\Administrators' SeDiskOperatorPrivilege SeAddUsersPrivilege > /dev/null
+say OK "$GROUP is BUILTIN\\Administrators, $ADMIN is a member"
+systemctl restart smbd
+
+# --- NT ACLs again, through samba --------------------------------------------------
+mig=zmb-migrate-$$
+pw=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+useradd -M -s /usr/sbin/nologin -G "$GROUP" "$mig"
+printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a "$mig" > /dev/null
+trap 'smbpasswd -x "$mig" > /dev/null 2>&1; userdel "$mig" 2> /dev/null; rm -f "$PY"' EXIT
+rc=0
+NTACL_NAME=$NTACL_NAME MIG_USER=$mig MIG_PASS=$pw python3 "$PY" apply "$backup/ntacl.json" "${shares[@]}" \
+  2> >(grep -vE 'directory_create|^Processing section|NTLMSSP|neg_flags|challenge flags|GENSEC backend|^Connecting to' | tee "$backup/apply.log" >&2) \
+  | tee -a "$backup/apply.log" || rc=$?
+if [ $rc -eq 0 ]; then
+  say OK "NT ACLs set again, log: $backup/apply.log"
+else
+  # half migrated is worse than not at all: the broad entries of the folders
+  # not done yet would be in force. Back to the old state, completely.
+  say ERROR "some NT ACLs failed (see $backup/apply.log): restoring the old state"
+  net conf drop
+  net conf import "$backup/registry.conf"
+  cp -a "$backup/smb.conf" /etc/samba/smb.conf
+  for s in "${shares[@]}"; do
+    (cd / && setfacl --restore="$backup/posix-acl-${s%%=*}.txt") || say ERROR "POSIX ACLs of ${s%%=*} not restored"
+  done
+  NTACL_NAME=$NTACL_NAME python3 "$PY" restore "$backup/ntacl.json" "${shares[@]}" 2> /dev/null || say ERROR "NT ACLs not restored"
+  systemctl restart smbd
+  die "migration failed, the old state is back. Please report $backup/apply.log"
+fi
+
+# --- extras --------------------------------------------------------------------------
+if [ "$cockpit" = 1 ]; then
+  DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq cockpit cockpit-file-sharing cockpit-identities cockpit-navigator > /dev/null 2>&1 || true
+  rm -f /etc/apt/sources.list.d/45drives* /usr/share/keyrings/45drives* /etc/apt/keyrings/45drives*
+  apt-get update -qq || true
+  say OK "cockpit and the 45drives repository removed"
+fi
+if ! dpkg -s smbclient > /dev/null 2>&1 || ! dpkg -s wsdd2 > /dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq smbclient wsdd2 > /dev/null 2>&1 || true
+fi
+if [ "$samfscon" = 1 ]; then
+  inst_samfscon
+  say OK "SAMFSCON: https://${LXC_IP%/*}:8444"
+fi
+if [ -n "$harden" ]; then
+  /usr/local/sbin/zmb-harden --level "$harden" --yes || rc=1
+else
+  /usr/local/sbin/zmb-harden --check || say INFO "to harden: pct exec CTID -- zmb-harden --level base"
+fi
+exit $rc
+INNER
