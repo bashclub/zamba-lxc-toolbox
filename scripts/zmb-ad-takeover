@@ -84,6 +84,8 @@ ldb_attr () { # BASE ATTR
 #   dns FQDN [IP..]  DNS records pointing to the host FQDN or its addresses;
 #                    prints "#ips ..." and one TAB separated line per record:
 #                    zone name type data deletable(yes|no) kind(dc|host|other)
+#   soa OLD NEW      set the primary server of SOAs naming OLD to NEW; prints
+#                    the zones changed
 #   ad NAME FQDN     AD objects of the DC NAME outside of DNS
 pyhelper () {
   DOMAIN_DN=$domain_dn FOREST_DN=$forest_dn SAM=$SAM MY_IPS="$(hostname -I 2> /dev/null)" KNOWN_BROKEN=$KNOWN_BROKEN \
@@ -260,6 +262,34 @@ elif cmd == "dns":
             if hit:
                 print(f"{zone}\t{name}\t{names[t]}\t{data}\t{deletable}\t{kind}")
 
+elif cmd == "soa":
+    # Windows writes the DC that loads an AD zone as primary server of its
+    # SOA, samba keeps what is stored: set it to this DC, with a new serial
+    from samba.ndr import ndr_unpack, ndr_pack
+    from samba.dcerpc import dnsp
+    old, new = args[0].lower().rstrip("."), args[1].rstrip(".")
+    for base in ("DC=DomainDnsZones," + domain, "DC=ForestDnsZones," + forest,
+                 "CN=MicrosoftDNS,CN=System," + domain):
+        for m in search(base, "(&(objectClass=dnsNode)(name=@))", ["dnsRecord", "dNSTombstoned"]):
+            if val(m, "dNSTombstoned").upper() == "TRUE" or "dnsRecord" not in m:
+                continue
+            out, changed = [], False
+            for v in m["dnsRecord"]:
+                r = ndr_unpack(dnsp.DnssrvRpcRecord, bytes(v))
+                if r.wType == dnsp.DNS_TYPE_SOA and str(r.data.mname).lower().rstrip(".") == old:
+                    r.data.mname = new
+                    r.data.serial = (r.data.serial + 1) & 0xFFFFFFFF
+                    r.dwSerial = r.data.serial
+                    out.append(ndr_pack(r))
+                    changed = True
+                else:
+                    out.append(bytes(v))
+            if changed:
+                msg = ldb.Message(m.dn)
+                msg["dnsRecord"] = ldb.MessageElement(out, ldb.FLAG_MOD_REPLACE, "dnsRecord")
+                db.modify(msg)
+                print(m.dn.parent().get_rdn_value())
+
 elif cmd == "ad":
     short, fq = args[0], args[1]
     expr = "(&(!(objectClass=dnsNode))(|(name=%s)(dNSHostName=%s)(sAMAccountName=%s$)))" % (
@@ -322,17 +352,25 @@ all_roles_mine () {
 }
 
 # GPOs in AD against the sysvol of this DC. full: also compare the sysvol
-# with the old DC, through the mount of sysvol-sync. Returns 1 on errors.
+# with the old DC, through the copy sysvol-sync has just fetched (MIRROR;
+# older versions: the CIFS mount MNT). Returns 1 on errors.
 gpo_check () { # local|full
-  local rc=0 src="" diff
+  local rc=0 src="" diff MIRROR="" MNT=""
   if [ "$1" = full ] && [ -f /etc/default/sysvol-sync ]; then
     # shellcheck disable=SC1091
-    MNT=$(. /etc/default/sysvol-sync; echo "$MNT")
-    if mountpoint -q "$MNT"; then
+    . /etc/default/sysvol-sync
+    if [ $check_only -eq 1 ] && [ -n "$MIRROR" ] && [ -x /usr/local/lib/sysvol-sync-fetch ]; then
+      # refresh the copy only, the local sysvol stays as it is
+      KRB5CCNAME=MEMORY:sysvol-sync timeout 20m /usr/local/lib/sysvol-sync-fetch "$SOURCE" "$realm" "$MIRROR" > /dev/null \
+        || say WARN "GPOs: cannot fetch the sysvol of the old DC, comparing with the copy of the last sync"
+    fi
+    if [ -n "$MIRROR" ] && [ -d "$MIRROR/Policies" ]; then
+      src=$MIRROR
+    elif [ -n "$MNT" ] && mountpoint -q "$MNT"; then
       src=$(find "$MNT" -mindepth 1 -maxdepth 1 -type d -iname "$realm" -print -quit)
     fi
     if [ -z "$src" ]; then
-      say ERROR "GPOs: cannot compare with the old DC, its sysvol is not mounted on $MNT"
+      say ERROR "GPOs: cannot compare with the old DC, sysvol-sync has no copy of its sysvol (journalctl -u sysvol-sync)"
       rc=1
     else
       diff=$(rsync -rcn --delete --itemize-changes --exclude=.DS_Store "$src/" "$sysvol/" 2>&1)
@@ -370,7 +408,7 @@ scan_residue () {
   fi
   if grep -qv '^#ips' <<< "$dns_residue"; then
     say INFO "DNS records of $old_fqdn (zone, name, type, data):"
-    grep -v '^#ips' <<< "$dns_residue" | awk -F '\t' '{ printf "    %-28s %-22s %-5s %s%s\n", $1, $2, $3, $4, ($6 == "other" ? "   (other name on its address: check by hand)" : ($5 == "no" ? "   (change by hand)" : "")) }'
+    grep -v '^#ips' <<< "$dns_residue" | awk -F '\t' '{ printf "    %-28s %-22s %-5s %s%s\n", $1, $2, $3, $4, ($6 == "other" ? "   (other name on its address: check by hand)" : ($3 == "SOA" ? "   (primary server: set to this DC with --remove-dc)" : ($5 == "no" ? "   (change by hand)" : ""))) }'
   else
     say OK "no DNS records of $old_fqdn left"
   fi
@@ -588,7 +626,16 @@ if [ -n "$remove_dc" ]; then
       rc=1
     fi
     if grep -q $'\tSOA\t' <<< "$dns_residue"; then
-      say WARN "the SOA of a zone names $old_short as primary server: dynamic updates may go there. Change it by hand."
+      # dynamic updates of clients go to the primary server of the SOA
+      me_fqdn=$(ldb_attr "${my_dn#CN=NTDS Settings,}" dNSHostName | head -n1)
+      me_fqdn=${me_fqdn:-$server}
+      while read -r zone; do
+        [ -n "$zone" ] && say OK "SOA of $zone: primary server is $me_fqdn now"
+      done < <(pyhelper soa "$old_fqdn" "$me_fqdn")
+      if grep -q $'\tSOA\t' <<< "$(pyhelper dns "$old_fqdn")"; then
+        say ERROR "the SOA of a zone still names $old_short as primary server"
+        rc=1
+      fi
     fi
     if grep -q $'\tother$' <<< "$dns_residue"; then
       say WARN "other names still point to an address of $old_short, see above: check them by hand"
@@ -597,7 +644,7 @@ if [ -n "$remove_dc" ]; then
   if [ -f /etc/default/sysvol-sync ]; then
     systemctl disable --now sysvol-sync.timer 2> /dev/null
     rm -f /root/.smbcredentials
-    say OK "sysvol-sync is off and /root/.smbcredentials (admin password) is deleted"
+    say OK "sysvol-sync is off (and the admin password of older versions, /root/.smbcredentials, is deleted)"
   fi
 fi
 
