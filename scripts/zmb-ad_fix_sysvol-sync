@@ -3,7 +3,9 @@
 # the installer sets up now (/usr/local/bin/sysvol-sync and sysvol-sync.timer).
 # The old cron job mirrored the whole share and deleted the local folder of the
 # realm, if Windows writes it in a different case, or emptied the local sysvol,
-# if the share was not mounted.
+# if the share was not mounted. The new sync reads the share with Kerberos as
+# the machine account of the DC: no CIFS mount and no stored admin password
+# any more; /root/.smbcredentials is deleted after the first good sync.
 #
 # Run it on the Proxmox host, from the directory of the toolbox:
 #   scripts/zmb-ad_fix_sysvol-sync CTID [//WINDOWS-DC/sysvol]
@@ -40,8 +42,8 @@ if [ -z "$SYSVOL_SOURCE" ]; then
   echo "Cannot find the sysvol share of the Windows DC, give it as second argument: //WINDOWS-DC/sysvol" >&2
   exit 1
 fi
-if [ ! -s /root/.smbcredentials ]; then
-  echo "/root/.smbcredentials is missing: this container is no zmb-ad-join." >&2
+if [[ $(testparm -s --parameter-name="server role" 2> /dev/null) != *"domain controller"* ]]; then
+  echo "this container is no samba AD DC (zmb-ad-join)." >&2
   exit 1
 fi
 

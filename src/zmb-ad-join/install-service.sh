@@ -110,14 +110,8 @@ fi
 rm /etc/krb5.conf
 ln -sf /var/lib/samba/private/krb5.conf /etc/krb5.conf
 
-install -m 600 /dev/null /root/.smbcredentials
-cat << EOF > /root/.smbcredentials
-username=$ZMB_ADMIN_USER
-password=$ZMB_ADMIN_PASS
-domain=$ZMB_DOMAIN
-EOF
-
-# mirror the sysvol of the Windows DC now and every 15 minutes
+# mirror the sysvol of the Windows DC now and every 15 minutes, with
+# Kerberos as the machine account of this DC
 SYSVOL_SOURCE="//$LXC_DNS/sysvol"
 inst_sysvol_sync
 

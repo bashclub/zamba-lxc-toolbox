@@ -371,23 +371,129 @@ EOF
 #### Sysvol sync of a samba DC joined to a Windows domain ####
 # Mirrors the folder of the realm in the sysvol share of a Windows DC to the
 # local sysvol, every 15 minutes (sysvol-sync.timer).
-# Uses SYSVOL_SOURCE (default: //$LXC_DNS/sysvol). The realm is read from
+# Reads the share over SMB with Kerberos as the machine account of this DC:
+# no stored password, no CIFS mount (works without keyctl and in unprivileged
+# containers). The files are fetched into a mirror folder first; the local
+# sysvol is only changed if that worked and looks like a sysvol.
+# Uses SYSVOL_SOURCE (default: //$LXC_DNS/sysvol); an IP address is resolved
+# to the name of the DC (Kerberos needs the name). The realm is read from
 # /etc/samba/smb.conf at runtime, unless REALM is set in /etc/default/sysvol-sync.
 inst_sysvol_sync() {
     cat << EOF > /etc/default/sysvol-sync
 # Settings of /usr/local/bin/sysvol-sync
 SOURCE=${SYSVOL_SOURCE:-//${LXC_DNS}/sysvol}
-MNT=/mnt/sysvol
-CREDENTIALS=/root/.smbcredentials
+# copy of the sysvol of the source DC, the local sysvol is mirrored from it
+MIRROR=/var/lib/sysvol-sync/mirror
 # realm of the domain, empty: read from /etc/samba/smb.conf
 REALM=
 EOF
 
+    install -d -m 0700 /var/lib/sysvol-sync
+    cat << 'EOF' > /usr/local/lib/sysvol-sync-fetch
+#!/usr/bin/python3
+# sysvol-sync-fetch //SERVER/SHARE REALM MIRROR
+# Copies the folder of the realm in the share to MIRROR (incremental: size and
+# modification time), with Kerberos as the machine account of this DC.
+import os, shutil, socket, sys
+from samba import credentials, param
+from samba.samba3 import libsmb_samba_internal as libsmb
+
+src, realm, mirror = sys.argv[1:4]
+server, share = src.lstrip("/").split("/", 1)
+lp = param.LoadParm()
+lp.load_default()
+creds = credentials.Credentials()
+creds.guess(lp)
+creds.set_machine_account(lp)
+creds.set_kerberos_state(credentials.MUST_USE_KERBEROS)
+
+try:
+    socket.inet_aton(server)
+    is_ip = True
+except OSError:
+    is_ip = ":" in server
+if is_ip:
+    # Kerberos needs the name of the DC: ask the DC itself (CLDAP)
+    from samba.net import Net
+    from samba.dcerpc import nbt
+    info = Net(creds, lp).finddc(address=server, flags=nbt.NBT_SERVER_DS)
+    print(f"{server} is {info.pdc_dns_name}")
+    server = info.pdc_dns_name
+
+ATTRS = (libsmb.FILE_ATTRIBUTE_SYSTEM | libsmb.FILE_ATTRIBUTE_DIRECTORY
+         | libsmb.FILE_ATTRIBUTE_ARCHIVE | libsmb.FILE_ATTRIBUTE_HIDDEN
+         | libsmb.FILE_ATTRIBUTE_READONLY)
+conn = libsmb.Conn(server, share, lp, creds)
+
+
+def entries(path):
+    return [e for e in conn.list(path, attribs=ATTRS) if e["name"] not in (".", "..")]
+
+
+# Windows keeps the case of the domain name given at the first promotion
+# (e.g. EXAMPLE.LOCAL), samba always uses lower case
+top = [e["name"] for e in entries("") if e["attrib"] & libsmb.FILE_ATTRIBUTE_DIRECTORY
+       and e["name"].lower() == realm.lower()]
+if not top:
+    sys.exit(f"no folder {realm} in {src}")
+names = {e["name"] for e in entries(top[0])}
+if "Policies" not in names:
+    if any(n.lower() == "policies" for n in names):
+        sys.exit(f"{src}/{top[0]} has its Policies folder in a different case, samba needs \"Policies\"")
+    sys.exit(f"no folder Policies in {src}/{top[0]}")
+
+copied = deleted = 0
+
+
+def sync(remote, local):
+    global copied, deleted
+    os.makedirs(local, exist_ok=True)
+    seen = set()
+    for e in entries(remote):
+        name, r, l = e["name"], remote + "\\" + e["name"], os.path.join(local, e["name"])
+        if e.get("reparse_tag"):
+            print(f"skipping reparse point {r}", file=sys.stderr)
+            continue
+        seen.add(name)
+        if e["attrib"] & libsmb.FILE_ATTRIBUTE_DIRECTORY:
+            if os.path.lexists(l) and not os.path.isdir(l):
+                os.unlink(l)
+            sync(r, l)
+            continue
+        if os.path.isdir(l) and not os.path.islink(l):
+            shutil.rmtree(l)
+        try:
+            st = os.lstat(l)
+            if st.st_size == e["size"] and int(st.st_mtime) == e["mtime"]:
+                continue
+        except FileNotFoundError:
+            pass
+        tmp = os.path.join(local, ".sysvol-sync.tmp")
+        with open(tmp, "wb") as f:
+            f.write(conn.loadfile(r))
+        os.utime(tmp, (e["mtime"], e["mtime"]))
+        os.replace(tmp, l)
+        copied += 1
+    for name in os.listdir(local):
+        if name not in seen:
+            p = os.path.join(local, name)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+            deleted += 1
+
+
+sync(top[0], mirror)
+print(f"{src}/{top[0]}: {copied} files copied, {deleted} removed")
+EOF
+    chmod 0750 /usr/local/lib/sysvol-sync-fetch
+
     cat << 'EOF' > /usr/local/bin/sysvol-sync
 #!/bin/bash
 # Mirrors the sysvol folder of the realm from a Windows DC to this samba DC.
-# Stops without touching the local sysvol, if the share is not mounted or the
-# source does not look like a sysvol (no folder Policies).
+# Stops without touching the local sysvol, if the source cannot be read
+# completely or does not look like a sysvol (no folder Policies).
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 set -euo pipefail
 . /etc/default/sysvol-sync
@@ -406,31 +512,15 @@ fi
 realm=${REALM:-$(awk -F '=' '/^[[:space:]]*realm[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' /etc/samba/smb.conf)}
 [ -n "$realm" ] || die "no realm in /etc/samba/smb.conf and none in /etc/default/sysvol-sync"
 
-if ! mountpoint -q "$MNT"; then
-  mkdir -p "$MNT"
-  mount -t cifs "$SOURCE" "$MNT" -o "ro,credentials=$CREDENTIALS" \
-    || die "cannot mount $SOURCE on $MNT, local sysvol left unchanged"
-fi
-
-# Windows keeps the case of the domain name given at the first promotion
-# (e.g. EXAMPLE.LOCAL), samba always uses lower case
-src=$(timeout 60 find "$MNT" -mindepth 1 -maxdepth 1 -type d -iname "$realm" -print -quit) \
-  || die "cannot read $MNT, local sysvol left unchanged"
-[ -n "$src" ] || die "no folder $realm in $SOURCE, local sysvol left unchanged"
-if [ ! -d "$src/Policies" ]; then
-  if [ -n "$(find "$src" -mindepth 1 -maxdepth 1 -type d -iname Policies -print -quit)" ]; then
-    die "$src has its Policies folder in a different case, samba needs \"Policies\": local sysvol left unchanged"
-  fi
-  die "no folder Policies in $src, local sysvol left unchanged"
-fi
+# own ticket cache: the machine account must not replace the ticket of root
+KRB5CCNAME=MEMORY:sysvol-sync timeout 20m /usr/local/lib/sysvol-sync-fetch "$SOURCE" "$realm" "$MIRROR" \
+  || die "cannot read $SOURCE, local sysvol left unchanged"
+[ -d "$MIRROR/Policies" ] || die "no folder Policies in $MIRROR, local sysvol left unchanged"
 
 dst=/var/lib/samba/sysvol/${realm,,}
 mkdir -p "$dst"
-# no -X/-A: CIFS does not show the NT ACLs, sysvolreset sets them below
 rc=0
-rsync -rlt --delete-after --exclude=.DS_Store "$src/" "$dst/" || rc=$?
-# 24: files vanished on the source during the sync, the next run takes them
-[ "$rc" -eq 24 ] && rc=0
+rsync -rlt --delete-after --exclude=.DS_Store "$MIRROR/" "$dst/" || rc=$?
 
 # also after a partial sync: the files copied need their ACLs
 if ! samba-tool ntacl sysvolcheck > /dev/null 2>&1 ; then
@@ -443,7 +533,7 @@ EOF
     cat << EOF > /etc/systemd/system/sysvol-sync.service
 [Unit]
 Description=Mirror the sysvol of the Windows DC
-After=network-online.target
+After=network-online.target samba-ad-dc.service
 Wants=network-online.target
 
 [Service]
@@ -464,14 +554,18 @@ OnUnitActiveSec=15min
 WantedBy=timers.target
 EOF
 
-    # replaced by the timer: the old cron job and the mount at boot
+    # replaced: the old cron job, the CIFS mount and the stored admin password
     rm -f /etc/cron.d/sysvol-sync
     sed -i '\|[[:space:]]/mnt/sysvol[[:space:]]|d' /etc/fstab
-    chmod 600 /root/.smbcredentials 2> /dev/null || true
+    if mountpoint -q /mnt/sysvol 2> /dev/null; then
+        umount /mnt/sysvol || true
+    fi
 
     systemctl daemon-reload
     # a failed first sync must not stop the setup of the DC: the timer retries
-    if ! /usr/local/bin/sysvol-sync; then
+    if /usr/local/bin/sysvol-sync; then
+        rm -f /root/.smbcredentials
+    else
         echo "WARNING: first sysvol sync failed, sysvol-sync.timer retries every 15 minutes (journalctl -u sysvol-sync)" >&2
     fi
     systemctl enable --now sysvol-sync.timer
