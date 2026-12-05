@@ -1,0 +1,165 @@
+#!/bin/bash
+# authentik-migrate: moves an existing authentik container of the toolbox
+# from docker compose (/opt/authentik) to podman quadlets, as the current
+# installer sets it up (inst_authentik_quadlets).
+#
+#   - saves a dump of the database and the files to /var/backups/authentik-migrate
+#   - takes over the settings of /opt/authentik/.env, above all the secret key
+#   - keeps the release line that runs now (no upgrade on the way)
+#   - stops docker, starts the quadlets, restores database and files, and
+#     waits until authentik answers; otherwise docker compose comes back
+#
+# Needs authentik 2025.10 or later (no redis); upgrade with docker compose
+# first if an older release runs.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/authentik-migrate CTID [--check] [--remove-docker]
+#     --check          only show what would be done
+#     --remove-docker  remove docker and /opt/authentik after a successful move
+# Take a snapshot of the container first (pct snapshot CTID pre-migrate).
+# Podman keeps its data in /var/lib/containers; the docker mountpoint
+# /var/lib/docker of old containers is not used any more.
+
+set -euo pipefail
+
+usage () { sed -n '17,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 1 ] || usage
+ctid=$1; shift
+check=0 remove=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check=1 ;;
+    --remove-docker) remove=1 ;;
+    *) usage ;;
+  esac
+  shift
+done
+
+cd "$(dirname "$0")/.."
+pct push "$ctid" src/functions.sh /root/zamba-functions.sh
+
+pct exec "$ctid" -- bash -s "$check" "$remove" << 'INNER'
+set -euo pipefail
+check=$1 remove=$2
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+# shellcheck disable=SC1091
+source /root/zamba-functions.sh
+rm -f /root/zamba-functions.sh
+
+OLD=/opt/authentik
+remove_docker () {
+  local pkgs
+  # only installed ones: apt refuses the whole list for one unknown package
+  pkgs=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+    docker-compose-plugin docker.io docker-cli docker-compose containerd 2> /dev/null | awk '$1 == "ii" {print $2}' || true)
+  # shellcheck disable=SC2086
+  [ -z "$pkgs" ] || DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $pkgs < /dev/null > /dev/null
+  rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.sources
+  if [ -d $OLD ]; then
+    install -d -m 0700 /var/backups/authentik-migrate
+    mv $OLD "/var/backups/authentik-migrate/opt-authentik-$(date +%Y%m%d-%H%M%S)"
+  fi
+  say OK "docker removed, $OLD moved to /var/backups/authentik-migrate"
+}
+if [ -f /etc/containers/systemd/authentik-server.container ]; then
+  say OK "authentik runs as podman quadlets already"
+  if [ "$remove" = 1 ] && [ "$check" = 0 ]; then
+    remove_docker
+  elif [ -d $OLD ]; then
+    say INFO "docker and $OLD are still there: --remove-docker removes both"
+  fi
+  exit 0
+fi
+[ -f $OLD/docker-compose.yml ] && [ -f $OLD/.env ] || die "no docker compose installation in $OLD"
+command -v docker > /dev/null || die "docker is not installed"
+compose () { (cd $OLD && docker compose "$@"); }
+
+envval () { sed -n "s/^$1=//p" $OLD/.env | tail -n 1; }
+pg_user=$(envval PG_USER); pg_user=${pg_user:-authentik}
+pg_db=$(envval PG_DB); pg_db=${pg_db:-authentik}
+[ -n "$(envval AUTHENTIK_SECRET_KEY)" ] || die "AUTHENTIK_SECRET_KEY missing in $OLD/.env"
+
+image=$(docker inspect --format '{{.Config.Image}}' "$(compose ps -q server)" 2> /dev/null || true)
+[ -n "$image" ] || die "the authentik server container does not run (docker compose ps)"
+version=${image##*:}
+[[ $version =~ ^([0-9]{4})\.([0-9]+) ]] || die "cannot read the release of $image"
+year=${BASH_REMATCH[1]} month=$((10#${BASH_REMATCH[2]}))
+line="$year.$month"
+if [ "$year" -lt 2025 ] || { [ "$year" -eq 2025 ] && [ "$month" -lt 10 ]; }; then
+  die "authentik $version still needs redis: upgrade to 2025.10 or later with docker compose first"
+fi
+
+say INFO "authentik $version (release line $line) moves from docker compose to podman quadlets"
+say INFO "database $pg_db (user $pg_user) by dump and restore, files of $OLD: $(cd $OLD && ls -d data media certs custom-templates 2> /dev/null | tr '\n' ' ')"
+[ "$remove" = 1 ] && say INFO "removes docker and $OLD afterwards"
+[ "$check" = 1 ] && exit 0
+
+backup=/var/backups/authentik-migrate/$(date +%Y%m%d-%H%M%S)
+install -d -m 0700 "$backup"
+cp -a $OLD/.env $OLD/docker-compose.yml "$backup/"
+
+compose stop server worker
+compose exec -T postgresql pg_dump -U "$pg_user" -d "$pg_db" -Fc < /dev/null > "$backup/authentik.dump" \
+  || { compose start server worker; die "pg_dump failed"; }
+say OK "database saved to $backup/authentik.dump ($(du -h "$backup/authentik.dump" | cut -f1))"
+compose down
+systemctl disable --now docker.socket docker.service > /dev/null 2>&1 || true
+
+rollback () {
+  say ERROR "$1, docker compose comes back"
+  systemctl stop authentik-server authentik-worker authentik-postgresql > /dev/null 2>&1 || true
+  rm -f /etc/containers/systemd/authentik*.container /etc/containers/systemd/authentik.network
+  systemctl daemon-reload
+  # the next attempt starts from scratch: the docker data is untouched
+  podman volume rm -f authentik-database authentik-data authentik-certs authentik-templates > /dev/null 2>&1 || true
+  rm -rf /etc/authentik
+  systemctl enable --now docker.socket docker.service > /dev/null 2>&1
+  compose up -d
+  die "authentik runs with docker compose again (backup in $backup)"
+}
+
+# settings: everything authentik reads from .env, with the database of the quadlets
+install -d -m 0700 /etc/authentik
+if [ ! -f /etc/authentik/authentik.env ]; then
+  pg_pass=$(openssl rand -hex 24)
+  printf 'POSTGRES_DB=authentik\nPOSTGRES_USER=authentik\nPOSTGRES_PASSWORD=%s\n' "$pg_pass" > /etc/authentik/postgresql.env
+  {
+    echo "# taken over from $OLD/.env by authentik-migrate"
+    grep -E '^AUTHENTIK_' $OLD/.env | grep -vE '^AUTHENTIK_(POSTGRESQL__|REDIS__|IMAGE=|TAG=)' || true
+    printf 'AUTHENTIK_POSTGRESQL__HOST=authentik-postgresql\nAUTHENTIK_POSTGRESQL__NAME=authentik\n'
+    printf 'AUTHENTIK_POSTGRESQL__USER=authentik\nAUTHENTIK_POSTGRESQL__PASSWORD=%s\n' "$pg_pass"
+  } > /etc/authentik/authentik.env
+  chmod 0600 /etc/authentik/*.env
+fi
+
+AUTHENTIK_TAG=$line inst_authentik_quadlets db-only > "$backup/install.log" 2>&1 || rollback "podman setup failed (see $backup/install.log)"
+podman exec -i authentik-postgresql pg_restore -U authentik -d authentik --no-owner --role=authentik --exit-on-error \
+  < "$backup/authentik.dump" > "$backup/restore.log" 2>&1 || rollback "pg_restore failed (see $backup/restore.log)"
+say OK "database restored"
+
+volume () { podman volume exists "$1" || podman volume create "$1" > /dev/null; podman volume inspect --format '{{.Mountpoint}}' "$1"; }
+[ -d $OLD/data ] && cp -a $OLD/data/. "$(volume authentik-data)/"
+if [ -d $OLD/media ]; then
+  dst=$(volume authentik-data)/media
+  mkdir -p "$dst" && cp -a $OLD/media/. "$dst/"
+fi
+[ -d $OLD/certs ] && cp -a $OLD/certs/. "$(volume authentik-certs)/"
+[ -d $OLD/custom-templates ] && cp -a $OLD/custom-templates/. "$(volume authentik-templates)/"
+
+systemctl start authentik-server authentik-worker || rollback "authentik does not start"
+for _ in $(seq 1 60); do
+  code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/-/health/ready/ || true)
+  [ "$code" = 200 ] && break
+  sleep 5
+done
+[ "$code" = 200 ] || rollback "authentik does not get ready (last answer $code)"
+say OK "authentik $version runs as podman quadlets: systemctl status authentik-server"
+
+if [ "$remove" = 1 ]; then
+  remove_docker
+else
+  say INFO "docker is stopped and disabled, $OLD is kept; --remove-docker removes both"
+fi
+INNER

@@ -448,6 +448,132 @@ samfscon_profiles() {
     chmod 0644 /etc/samfscon/servers.json
 }
 
+#### authentik as podman quadlets ####
+# The containers of the docker-compose.yml of goauthentik.io as quadlets in
+# the network authentik: authentik-postgresql, authentik-server (https 443,
+# http 80), authentik-worker. Settings in /etc/authentik/{postgresql,authentik}.env;
+# existing files are kept (the secret key must never change), so it can run
+# again, e.g. from scripts/authentik-migrate. Data in podman volumes.
+# AUTHENTIK_TAG: release line (default 2026.11), patch releases come with
+# podman-auto-update.timer.
+# usage: inst_authentik_quadlets [db-only]
+inst_authentik_quadlets() {
+    local tag=${AUTHENTIK_TAG:-2026.11} q=/etc/containers/systemd
+    DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" podman
+    install -d -m 0700 /etc/authentik
+    if [ ! -f /etc/authentik/postgresql.env ]; then
+        local pg_pass
+        pg_pass=$(openssl rand -hex 24)
+        printf 'POSTGRES_DB=authentik\nPOSTGRES_USER=authentik\nPOSTGRES_PASSWORD=%s\n' "$pg_pass" > /etc/authentik/postgresql.env
+        cat << EOF > /etc/authentik/authentik.env
+AUTHENTIK_SECRET_KEY=$(openssl rand -hex 32)
+AUTHENTIK_POSTGRESQL__HOST=authentik-postgresql
+AUTHENTIK_POSTGRESQL__NAME=authentik
+AUTHENTIK_POSTGRESQL__USER=authentik
+AUTHENTIK_POSTGRESQL__PASSWORD=$pg_pass
+AUTHENTIK_DISABLE_UPDATE_CHECK=false
+AUTHENTIK_ERROR_REPORTING__ENABLED=false
+AUTHENTIK_DISABLE_STARTUP_ANALYTICS=true
+AUTHENTIK_AVATARS=initials
+AUTHENTIK_EMAIL__HOST=
+AUTHENTIK_EMAIL__PORT=
+AUTHENTIK_EMAIL__USERNAME=
+AUTHENTIK_EMAIL__PASSWORD=
+# Use StartTLS
+AUTHENTIK_EMAIL__USE_TLS=false
+# Use SSL
+AUTHENTIK_EMAIL__USE_SSL=false
+AUTHENTIK_EMAIL__TIMEOUT=10
+# Email address authentik will send from, should have a correct @domain
+AUTHENTIK_EMAIL__FROM=
+EOF
+        chmod 0600 /etc/authentik/*.env
+    fi
+
+    install -d -m 0755 "$q"
+    cat << 'EOF' > "$q/authentik.network"
+# written by the zamba-lxc-toolbox (inst_authentik_quadlets)
+[Network]
+NetworkName=authentik
+EOF
+    cat << 'EOF' > "$q/authentik-postgresql.container"
+# written by the zamba-lxc-toolbox (inst_authentik_quadlets)
+[Unit]
+Description=authentik database
+
+[Container]
+Image=docker.io/library/postgres:16-alpine
+ContainerName=authentik-postgresql
+AutoUpdate=registry
+Network=authentik.network
+EnvironmentFile=/etc/authentik/postgresql.env
+Volume=authentik-database:/var/lib/postgresql/data
+HealthCmd=pg_isready -d authentik -U authentik
+HealthInterval=30s
+HealthRetries=5
+HealthStartPeriod=20s
+HealthTimeout=5s
+HealthStartupCmd=pg_isready -d authentik -U authentik
+HealthStartupInterval=2s
+HealthStartupRetries=60
+# the server and the worker start once the database answers
+Notify=healthy
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    local role
+    for role in server worker; do
+        {
+            cat << EOF
+# written by the zamba-lxc-toolbox (inst_authentik_quadlets)
+[Unit]
+Description=authentik $role
+Requires=authentik-postgresql.service
+After=authentik-postgresql.service
+
+[Container]
+Image=ghcr.io/goauthentik/server:$tag
+ContainerName=authentik-$role
+AutoUpdate=registry
+Network=authentik.network
+Exec=$role
+EnvironmentFile=/etc/authentik/authentik.env
+ShmSize=512m
+Volume=authentik-data:/data
+Volume=authentik-templates:/templates
+EOF
+            if [ "$role" = server ]; then
+                printf 'PublishPort=80:9000\nPublishPort=443:9443\n'
+            else
+                # as in the compose file: root, the certificates, and the
+                # docker API (here: podman's) for outposts managed by authentik
+                printf 'User=root\nVolume=authentik-certs:/certs\nVolume=/run/podman/podman.sock:/var/run/docker.sock\n'
+            fi
+            cat << 'EOF'
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        } > "$q/authentik-$role.container"
+    done
+
+    systemctl enable --now podman.socket
+    systemctl daemon-reload
+    systemctl start authentik-postgresql.service
+    # db-only: the caller restores a database before authentik starts
+    [ "${1:-}" = db-only ] || systemctl start authentik-server.service authentik-worker.service
+    systemctl enable --now podman-auto-update.timer
+}
+
 #### Sysvol sync of a samba DC joined to a Windows domain ####
 # Mirrors the folder of the realm in the sysvol share of a Windows DC to the
 # local sysvol, every 15 minutes (sysvol-sync.timer).
