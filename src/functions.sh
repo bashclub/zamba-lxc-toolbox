@@ -325,84 +325,45 @@ zmb_finish() {
     fi
 }
 
-#### SAMFSCON, the Samba FileServer Console (Dennis Bäumer) ####
-# Runs the console as podman quadlet on this samba container (zmb-standalone
-# or zmb-member), published on its address (https://HOST:8444, http :8081
-# redirects), for this samba server only. Updated by podman-auto-update.timer.
-# usage: inst_samfscon [standalone|ad_member]
-#   standalone: sign-in with a local account and its password (NTLM)
-#   ad_member:  sign-in with a domain account (Kerberos, realm ZMB_REALM),
-#               needs registry shares and SeDiskOperatorPrivilege, see zmb-member
-# https://github.com/onlinecrash24/SAMFSCON
-inst_samfscon() {
-    local mode=${1:-standalone} ip=${LXC_IP:-dhcp} host=${LXC_HOSTNAME:-$(hostname -s)} server extra=""
-    ip=${ip%/*}
-    # dhcp: the address the container has now
-    [[ $ip =~ ^[0-9.]+$ ]] || ip=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4; exit}')
-    case $mode in
-        standalone)
-            server=$ip
-            extra="Environment=SAMFSCON_ALLOW_STANDALONE=1"
-            ;;
-        ad_member)
-            # Kerberos needs the name the server joined with (cifs/NAME@REALM)
-            server=${host,,}.${ZMB_REALM,,}
-            # The realm comes from a server profile, not from SAMFSCON_REALM:
-            # with that variable set, SAMFSCON 0.2.0 fails at every sign-in
-            # (settings.dc_hosts, no such attribute).
-            install -d -m 0755 /etc/samfscon
-            cat << EOF > /etc/samfscon/servers.json
-[
-  {
-    "id": "${host,,}",
-    "label": "${server}",
-    "host": "${server}",
-    "mode": "ad_member",
-    "realm": "${ZMB_REALM^^}",
-    "workgroup": "${ZMB_DOMAIN^^}"
-  }
-]
-EOF
-            chmod 0644 /etc/samfscon/servers.json
-            extra="Environment=SAMFSCON_SERVERS_FILE=/etc/samfscon/servers.json
-Volume=/etc/samfscon/servers.json:/etc/samfscon/servers.json:ro
-AddHost=${server}:${ip}"
-            ;;
-        *) echo "inst_samfscon: mode must be standalone or ad_member, not $mode" >&2; return 1 ;;
-    esac
+#### SAMADCON and SAMFSCON (Dennis Bäumer) as podman quadlets ####
+# Both consoles have the same shape: nginx on 8443 (https) and 8080 (redirect
+# to https), running as uid 1000, named volumes, Kerberos caches in /dev/shm.
+# Updated by podman-auto-update.timer.
+# usage: sam_console_quadlet NAME PUBLISH HTTPS_PORT HTTP_PORT PUBLIC_HOST [EXTRA]
+#   NAME         samadcon or samfscon (image ghcr.io/onlinecrash24/NAME)
+#   PUBLISH      address to publish on, empty: every interface
+#   EXTRA        further lines for the [Container] section
+# The console creates a self-signed certificate in the volume NAME-tls
+# (podman volume inspect NAME-tls); a real one goes there as server.crt and
+# server.key. Named volumes, because the console runs as uid 1000, which can
+# be a local account of the container.
+sam_console_quadlet() {
+    local name=$1 publish=${2:+$2:} https=$3 http=$4 public=$5 extra=${6:-} var=${1^^}
     DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" podman
-
-    # the console creates a self-signed certificate in the volume samfscon-tls
-    # (podman volume inspect samfscon-tls); a real one goes there as
-    # server.crt and server.key. A named volume, because the console runs as
-    # uid 1000, which can be a local account of this container (zmb-standalone).
     install -d -m 0755 /etc/containers/systemd
-    cat << EOF > /etc/containers/systemd/samfscon.container
-# SAMFSCON, written by the zamba-lxc-toolbox (inst_samfscon ${mode})
+    cat << EOF > "/etc/containers/systemd/$name.container"
+# $var, written by the zamba-lxc-toolbox (sam_console_quadlet)
 [Unit]
-Description=SAMFSCON, the Samba FileServer Console
+Description=$var, https://$public:$https
 Wants=network-online.target
-After=network-online.target smbd.service
+After=network-online.target smbd.service samba-ad-dc.service
 
 [Container]
-Image=ghcr.io/onlinecrash24/samfscon:latest
-ContainerName=samfscon
+Image=ghcr.io/onlinecrash24/$name:latest
+ContainerName=$name
 AutoUpdate=registry
-Environment=SAMFSCON_PUBLIC_HOST=${host}.${LXC_DOMAIN:-$(hostname -d)}
-Environment=SAMFSCON_PUBLIC_HTTPS_PORT=8444
-Environment=SAMFSCON_SERVER_HOST=${server}
-Environment=SAMFSCON_SERVER_MODE=${mode}
-Environment=SAMFSCON_WORKGROUP=${ZMB_DOMAIN:-WORKGROUP}
-Environment=SAMFSCON_LOG_LEVEL=INFO
-${extra}
-PublishPort=${ip}:8444:8443
-PublishPort=${ip}:8081:8080
-Volume=samfscon-tls:/etc/samfscon/tls
-Volume=samfscon-cache:/var/cache/samfscon
-Volume=samfscon-data:/var/lib/samfscon
-Volume=samfscon-logs:/var/log/samfscon
+Environment=${var}_PUBLIC_HOST=$public
+Environment=${var}_PUBLIC_HTTPS_PORT=$https
+Environment=${var}_LOG_LEVEL=INFO
+$extra
+PublishPort=$publish$https:8443
+PublishPort=$publish$http:8080
+Volume=$name-tls:/etc/$name/tls
+Volume=$name-cache:/var/cache/$name
+Volume=$name-data:/var/lib/$name
+Volume=$name-logs:/var/log/$name
 ShmSize=64m
-Tmpfs=/run/samfscon:mode=0700,size=8m,U
+Tmpfs=/run/$name:mode=0700,size=8m,U
 NoNewPrivileges=true
 DropCapability=ALL
 
@@ -414,8 +375,77 @@ TimeoutStartSec=900
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl restart samfscon.service
+    systemctl restart "$name.service"
     systemctl enable --now podman-auto-update.timer
+}
+
+# address of this container: LXC_IP, or with dhcp the one it has now
+lxc_ipv4() {
+    local ip=${LXC_IP:-dhcp}
+    ip=${ip%/*}
+    [[ $ip =~ ^[0-9.]+$ ]] || ip=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+    echo "$ip"
+}
+
+#### SAMFSCON, the Samba FileServer Console, on the samba server itself ####
+# For this samba server only, on its address: https://HOST:8444 (http :8081).
+# usage: inst_samfscon [standalone|ad_member]
+#   standalone: sign-in with a local account and its password (NTLM)
+#   ad_member:  sign-in with a domain account (Kerberos, realm ZMB_REALM),
+#               needs registry shares and SeDiskOperatorPrivilege, see zmb-member
+# https://github.com/onlinecrash24/SAMFSCON
+inst_samfscon() {
+    local mode=${1:-standalone} ip host=${LXC_HOSTNAME:-$(hostname -s)} server extra
+    ip=$(lxc_ipv4)
+    case $mode in
+        standalone)
+            server=$ip
+            extra="Environment=SAMFSCON_SERVER_HOST=$server
+Environment=SAMFSCON_SERVER_MODE=standalone
+Environment=SAMFSCON_WORKGROUP=${ZMB_DOMAIN:-WORKGROUP}
+Environment=SAMFSCON_ALLOW_STANDALONE=1"
+            ;;
+        ad_member)
+            # Kerberos needs the name the server joined with (cifs/NAME@REALM)
+            server=${host,,}.${ZMB_REALM,,}
+            samfscon_profiles "$server:ad_member"
+            extra="Environment=SAMFSCON_SERVER_HOST=$server
+Environment=SAMFSCON_SERVER_MODE=ad_member
+Environment=SAMFSCON_WORKGROUP=${ZMB_DOMAIN:-WORKGROUP}
+Environment=SAMFSCON_SERVERS_FILE=/etc/samfscon/servers.json
+Volume=/etc/samfscon/servers.json:/etc/samfscon/servers.json:ro
+AddHost=$server:$ip"
+            ;;
+        *) echo "inst_samfscon: mode must be standalone or ad_member, not $mode" >&2; return 1 ;;
+    esac
+    sam_console_quadlet samfscon "$ip" 8444 8081 "$host.${LXC_DOMAIN:-$(hostname -d)}" "$extra"
+}
+
+# Writes /etc/samfscon/servers.json, the servers offered at sign-in.
+# usage: samfscon_profiles HOST[:MODE] ...
+#   MODE ad_member (default; realm ZMB_REALM) or standalone (workgroup ZMB_DOMAIN)
+# The realm of a member comes from its profile, not from SAMFSCON_REALM: with
+# that variable set, SAMFSCON 0.2.0 fails at every sign-in (settings.dc_hosts).
+samfscon_profiles() {
+    local entry host mode sep=""
+    install -d -m 0755 /etc/samfscon
+    {
+        echo "["
+        for entry in "$@"; do
+            host=${entry%%:*}
+            mode=ad_member
+            [[ $entry == *:* ]] && mode=${entry#*:}
+            printf '%s  {"id": "%s", "label": "%s", "host": "%s", "mode": "%s", ' "$sep" "${host//./-}" "$host" "$host" "$mode"
+            if [ "$mode" = standalone ]; then
+                printf '"workgroup": "%s"}' "${ZMB_DOMAIN:-WORKGROUP}"
+            else
+                printf '"realm": "%s", "workgroup": "%s"}' "${ZMB_REALM^^}" "${ZMB_DOMAIN^^}"
+            fi
+            sep=$',\n'
+        done
+        printf '\n]\n'
+    } > /etc/samfscon/servers.json
+    chmod 0644 /etc/samfscon/servers.json
 }
 
 #### Sysvol sync of a samba DC joined to a Windows domain ####

@@ -160,6 +160,24 @@ ZMB_SHARES="share1,share2"
 ```
 <br>
 
+## SAMADCON / SAMFSCON section
+Settings of the web consoles `samadcon` and `samfscon`, each on its own container (podman quadlet, https on port 443).
+<br>
+
+### SAMADCON_DC_HOSTS
+Domain controllers SAMADCON talks to, comma separated. Empty: `LXC_DNS`. The realm is `ZMB_REALM`; the resolver `LXC_DNS` has to serve the zone of the domain.
+```bash
+SAMADCON_DC_HOSTS=""
+```
+<br>
+
+### SAMFSCON_SERVERS
+Samba servers SAMFSCON offers at sign-in, comma separated, `HOST[:standalone]`. Domain members by the name they joined with (sign-in with a domain account, realm `ZMB_REALM`), standalone servers with `:standalone` (sign-in with a local account). More servers later in `/etc/samfscon/servers.json`.
+```bash
+SAMFSCON_SERVERS="zmb-member.zmb.rocks,nas.zmb.rocks:standalone"
+```
+<br>
+
 ## Mailpiler section
 This section configures the mailpiler email archive
 <br>

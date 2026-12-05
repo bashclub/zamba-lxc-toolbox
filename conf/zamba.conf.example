@@ -136,6 +136,16 @@ ZMB_HARDENING="base"
 # file permissions, sessions and open files (standalone: also local accounts; member: sign-in with a domain account)
 ZMB_SAMFSCON=1
 
+############### SAMADCON / SAMFSCON Section ###############
+
+# samadcon: domain controllers the console talks to, comma separated; empty: LXC_DNS.
+# The realm is ZMB_REALM; LXC_DNS has to serve the zone of the domain (SRV records).
+SAMADCON_DC_HOSTS=""
+
+# samfscon: samba servers offered at sign-in, comma separated, HOST[:standalone].
+# Domain members by the name they joined with (realm ZMB_REALM), standalone servers with :standalone
+SAMFSCON_SERVERS="zmb-member.zmb.rocks"
+
 ############### Mailpiler-Section ###############
 
 PILER_BRANCH=release

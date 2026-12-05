@@ -21,6 +21,8 @@ Proxmox VE Server (>=6.30) with at least one configured ZFS Pool.
 - `omada` => TP-Link Omada SDN Controller [www.tp-link.com](https://www.tp-link.com/de/omada-sdn/)
 - `onlyoffice` => OnlyOffice [onlyoffice.com](https://onlyoffice.com)
 - `open3a` => Open3a web based accounting software [open3a.de](https://open3a.de)
+- `samadcon` => SAMADCON web console for an Active Directory: users, computers, groups, DNS, group policies [github.com/onlinecrash24/SAMADCON](https://github.com/onlinecrash24/SAMADCON), podman quadlet
+- `samfscon` => SAMFSCON web console for samba file servers: shares, permissions, sessions [github.com/onlinecrash24/SAMFSCON](https://github.com/onlinecrash24/SAMFSCON), podman quadlet
 - `proxmox-pbs` => Proxmox Backup Server [proxmox.com](https://proxmox.com/en/proxmox-backup-server)
 - `unifi` => Unifi Controller [ui.com](https://ui.com)
 - `urbackup` => UrBackup Server [urbackup.org](https://urbackup.org)
@@ -29,8 +31,8 @@ Proxmox VE Server (>=6.30) with at least one configured ZFS Pool.
 - `zammad` => Zammad Helpdesk and Ticketing Software [zammad.org](https://zammad.org/)
 - `zmb-ad` => ZMB (Samba) Active Directory Domain Controller, DNS Backends `SAMBA_INTERNAL` and `BIND9_DLZ` are supported
 - `zmb-ad-join` => Additional Active Directory Domain Controller joining an existing Domain
-- `zmb-member` => ZMB (Samba) AD member with ZFS volume snapshot support
-- `zmb-standalone` => ZMB (Samba) standalone server with ZFS volume snapshot support
+- `zmb-member` => ZMB (Samba) AD member with ZFS volume snapshot support, shares in the registry, optional SAMFSCON
+- `zmb-standalone` => ZMB (Samba) standalone server with ZFS volume snapshot support, Windows ACLs, optional SAMFSCON
 ## Usage
 Just ssh into your Proxmox machine and clone this git repository. Make sure you have installed `git`.
 ```bash
