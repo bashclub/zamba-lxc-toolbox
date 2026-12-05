@@ -24,6 +24,7 @@ Proxmox VE Server (>=6.30) with at least one configured ZFS Pool.
 - `samadcon` => SAMADCON web console for an Active Directory: users, computers, groups, DNS, group policies [github.com/onlinecrash24/SAMADCON](https://github.com/onlinecrash24/SAMADCON), podman quadlet
 - `samfscon` => SAMFSCON web console for samba file servers: shares, permissions, sessions [github.com/onlinecrash24/SAMFSCON](https://github.com/onlinecrash24/SAMFSCON), podman quadlet
 - `proxmox-pbs` => Proxmox Backup Server [proxmox.com](https://proxmox.com/en/proxmox-backup-server)
+- `roster` => Roster RMM, remote monitoring & management server [github.com/boonkerz/roster](https://github.com/boonkerz/roster)
 - `unifi` => Unifi Controller [ui.com](https://ui.com)
 - `urbackup` => UrBackup Server [urbackup.org](https://urbackup.org)
 - `vaultwarden` => Bitwarder compatible Passwordmanager [github.com/dani-garcia/vaultwarden](https://github.com/dani-garcia/vaultwarden)
