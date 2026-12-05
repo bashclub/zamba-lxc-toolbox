@@ -304,6 +304,18 @@ zmb_member_join() {
     return 1
 }
 
+# SeDiskOperatorPrivilege on this member for the group Domain Admins (found by
+# its SID, so the name in any language works): the domain admins may change
+# the share permissions remotely (SAMFSCON, Computer Management of Windows).
+zmb_member_grant_disk_operator() {
+    local dom_sid name
+    dom_sid=$(wbinfo -D "$ZMB_DOMAIN" | awk '$1 == "SID" {print $3}')
+    [ -n "$dom_sid" ] || { echo "cannot find the SID of the domain $ZMB_DOMAIN" >&2; return 1; }
+    # "DOMAIN/Domain Admins 2": separator of winbind, type at the end
+    name=$(wbinfo -s "$dom_sid-512" | sed -E 's/ [0-9]+$//; s|/|\\|')
+    net sam rights grant "$name" SeDiskOperatorPrivilege
+}
+
 # Root mapping and hardening of a zamba samba container, see the scripts
 # zmb-root-map and zmb-harden (pushed by install.sh to /usr/local/sbin).
 zmb_finish() {
@@ -314,21 +326,59 @@ zmb_finish() {
 }
 
 #### SAMFSCON, the Samba FileServer Console (Dennis Bäumer) ####
-# Runs the console as podman quadlet on this zmb-standalone container,
-# published on its address (https://HOST:8444, http :8081 redirects), for
-# this samba server only. Updated by podman-auto-update.timer.
+# Runs the console as podman quadlet on this samba container (zmb-standalone
+# or zmb-member), published on its address (https://HOST:8444, http :8081
+# redirects), for this samba server only. Updated by podman-auto-update.timer.
+# usage: inst_samfscon [standalone|ad_member]
+#   standalone: sign-in with a local account and its password (NTLM)
+#   ad_member:  sign-in with a domain account (Kerberos, realm ZMB_REALM),
+#               needs registry shares and SeDiskOperatorPrivilege, see zmb-member
 # https://github.com/onlinecrash24/SAMFSCON
 inst_samfscon() {
-    local ip=${LXC_IP%/*}
+    local mode=${1:-standalone} ip=${LXC_IP:-dhcp} host=${LXC_HOSTNAME:-$(hostname -s)} server extra=""
+    ip=${ip%/*}
+    # dhcp: the address the container has now
+    [[ $ip =~ ^[0-9.]+$ ]] || ip=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+    case $mode in
+        standalone)
+            server=$ip
+            extra="Environment=SAMFSCON_ALLOW_STANDALONE=1"
+            ;;
+        ad_member)
+            # Kerberos needs the name the server joined with (cifs/NAME@REALM)
+            server=${host,,}.${ZMB_REALM,,}
+            # The realm comes from a server profile, not from SAMFSCON_REALM:
+            # with that variable set, SAMFSCON 0.2.0 fails at every sign-in
+            # (settings.dc_hosts, no such attribute).
+            install -d -m 0755 /etc/samfscon
+            cat << EOF > /etc/samfscon/servers.json
+[
+  {
+    "id": "${host,,}",
+    "label": "${server}",
+    "host": "${server}",
+    "mode": "ad_member",
+    "realm": "${ZMB_REALM^^}",
+    "workgroup": "${ZMB_DOMAIN^^}"
+  }
+]
+EOF
+            chmod 0644 /etc/samfscon/servers.json
+            extra="Environment=SAMFSCON_SERVERS_FILE=/etc/samfscon/servers.json
+Volume=/etc/samfscon/servers.json:/etc/samfscon/servers.json:ro
+AddHost=${server}:${ip}"
+            ;;
+        *) echo "inst_samfscon: mode must be standalone or ad_member, not $mode" >&2; return 1 ;;
+    esac
     DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" podman
 
     # the console creates a self-signed certificate in the volume samfscon-tls
     # (podman volume inspect samfscon-tls); a real one goes there as
     # server.crt and server.key. A named volume, because the console runs as
-    # uid 1000, which is the zamba admin user on this container.
+    # uid 1000, which can be a local account of this container (zmb-standalone).
     install -d -m 0755 /etc/containers/systemd
     cat << EOF > /etc/containers/systemd/samfscon.container
-# SAMFSCON, written by the zamba-lxc-toolbox (inst_samfscon)
+# SAMFSCON, written by the zamba-lxc-toolbox (inst_samfscon ${mode})
 [Unit]
 Description=SAMFSCON, the Samba FileServer Console
 Wants=network-online.target
@@ -338,13 +388,13 @@ After=network-online.target smbd.service
 Image=ghcr.io/onlinecrash24/samfscon:latest
 ContainerName=samfscon
 AutoUpdate=registry
-Environment=SAMFSCON_PUBLIC_HOST=${LXC_HOSTNAME}.${LXC_DOMAIN}
+Environment=SAMFSCON_PUBLIC_HOST=${host}.${LXC_DOMAIN:-$(hostname -d)}
 Environment=SAMFSCON_PUBLIC_HTTPS_PORT=8444
-Environment=SAMFSCON_SERVER_HOST=${ip}
-Environment=SAMFSCON_SERVER_MODE=standalone
+Environment=SAMFSCON_SERVER_HOST=${server}
+Environment=SAMFSCON_SERVER_MODE=${mode}
 Environment=SAMFSCON_WORKGROUP=${ZMB_DOMAIN:-WORKGROUP}
-Environment=SAMFSCON_ALLOW_STANDALONE=1
 Environment=SAMFSCON_LOG_LEVEL=INFO
+${extra}
 PublishPort=${ip}:8444:8443
 PublishPort=${ip}:8081:8080
 Volume=samfscon-tls:/etc/samfscon/tls
@@ -364,7 +414,7 @@ TimeoutStartSec=900
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl start samfscon.service
+    systemctl restart samfscon.service
     systemctl enable --now podman-auto-update.timer
 }
 

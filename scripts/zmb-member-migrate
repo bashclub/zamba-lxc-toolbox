@@ -1,0 +1,157 @@
+#!/bin/bash
+# zmb-member-migrate: brings an existing zmb-member container to the share
+# setup of the current installer.
+#
+# Old containers defined their shares in /etc/samba/smb.conf. New ones keep
+# them in the registry (net conf), so that they can be managed remotely with
+# SAMFSCON, "net rpc conf" or the Computer Management of Windows. This script
+#   - saves smb.conf and the registry to /var/backups/zmb-member-migrate
+#   - moves the share sections of smb.conf into the registry, unchanged;
+#     [homes], [printers] and [print$] stay in smb.conf
+#   - sets "registry shares = yes" and "include = registry"
+#   - gives the group Domain Admins SeDiskOperatorPrivilege (share permissions)
+# and checks that samba serves every share exactly as before; otherwise
+# smb.conf and the registry are restored.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/zmb-member-migrate CTID [--check] [--samfscon]
+#     --check     only show what would be done
+#     --samfscon  also install the SAMFSCON web console (https://IP:8444),
+#                 sign-in with a domain account
+# Take a snapshot of the container first (pct snapshot CTID pre-migrate).
+
+set -euo pipefail
+
+usage () { sed -n '18,21p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 1 ] || usage
+ctid=$1; shift
+check=0 samfscon=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check=1 ;;
+    --samfscon) samfscon=1 ;;
+    *) usage ;;
+  esac
+  shift
+done
+
+cd "$(dirname "$0")/.."
+pct push "$ctid" src/functions.sh /root/zamba-functions.sh
+
+pct exec "$ctid" -- bash -s "$check" "$samfscon" << 'INNER'
+set -euo pipefail
+check=$1 samfscon=$2
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+# shellcheck disable=SC1091
+source /root/zamba-functions.sh
+rm -f /root/zamba-functions.sh
+# shellcheck disable=SC1091
+[ -f /root/zamba.conf ] && source /root/zamba.conf
+
+CONF=/etc/samba/smb.conf
+param () { testparm -s --parameter-name="$1" 2> /dev/null || true; }
+
+[ "$(param security | tr '[:lower:]' '[:upper:]')" = ADS ] || die "this container is no domain member (security = ADS)"
+wbinfo -t > /dev/null 2>&1 || die "winbind cannot reach the domain (wbinfo -t)"
+ZMB_DOMAIN=${ZMB_DOMAIN:-$(param workgroup)}
+ZMB_REALM=${ZMB_REALM:-$(param realm)}
+if grep -qiE '^[[:space:]]*include[[:space:]]*=' "$CONF" && ! grep -qiE '^[[:space:]]*include[[:space:]]*=[[:space:]]*registry[[:space:]]*$' "$CONF"; then
+  die "$CONF includes other files, move their shares by hand (net conf import FILE SHARE)"
+fi
+
+# share sections of smb.conf that move into the registry
+mapfile -t move < <(awk '
+  /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+    s = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", s)
+    l = tolower(s)
+    if (l != "global" && l != "homes" && l != "printers" && l != "print$") print s
+  }' "$CONF")
+
+registry_shares=$(param "registry shares")
+for s in "${move[@]}"; do
+  if net conf showshare "$s" > /dev/null 2>&1; then
+    die "share $s is defined in smb.conf and in the registry, clean that up first (net conf showshare \"$s\")"
+  fi
+done
+
+if [ ${#move[@]} -eq 0 ] && [ "${registry_shares,,}" = yes ]; then
+  say OK "shares are in the registry already"
+else
+  say INFO "shares to move into the registry: ${move[*]:-(none)}"
+  [ "${registry_shares,,}" = yes ] || say INFO "sets registry shares = yes and include = registry"
+fi
+say INFO "grants SeDiskOperatorPrivilege to the group Domain Admins of $ZMB_DOMAIN"
+[ "$samfscon" = 1 ] && say INFO "installs SAMFSCON (https://${LXC_HOSTNAME:-$(hostname)}:8444)"
+[ "$check" = 1 ] && exit 0
+
+if [ ${#move[@]} -gt 0 ] || [ "${registry_shares,,}" != yes ]; then
+  backup=/var/backups/zmb-member-migrate/$(date +%Y%m%d-%H%M%S)
+  install -d -m 0700 "$backup"
+  cp -a "$CONF" "$backup/smb.conf"
+  net conf list > "$backup/registry.conf"
+  for s in "${move[@]}"; do
+    testparm -s --section-name="$s" 2> /dev/null > "$backup/share-$s.before"
+  done
+  cat > "$backup/RESTORE" << EOF
+cp -a $backup/smb.conf $CONF
+net conf drop && net conf import $backup/registry.conf
+smbcontrol all reload-config
+EOF
+  say INFO "backup in $backup"
+
+  rollback () {
+    say ERROR "$1, restoring smb.conf and registry"
+    cp -a "$backup/smb.conf" "$CONF"
+    net conf drop
+    [ -s "$backup/registry.conf" ] && net conf import "$backup/registry.conf"
+    smbcontrol all reload-config || true
+    die "nothing changed (backup in $backup)"
+  }
+
+  for s in "${move[@]}"; do
+    net conf import "$CONF" "$s" || rollback "cannot import share $s"
+  done
+
+  # smb.conf: global section with the registry lines, special sections kept
+  awk -v moved="$(printf '%s\n' "${move[@]}")" '
+    BEGIN { n = split(moved, m, "\n"); for (i = 1; i <= n; i++) if (m[i] != "") mv[tolower(m[i])] = 1 }
+    function close_global() {
+      if (in_global) {
+        if (!rs) print "\tregistry shares = yes"
+        if (!inc) print "\tinclude = registry"
+        print ""
+        in_global = 0
+      }
+    }
+    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+      close_global()
+      s = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", s); s = tolower(s)
+      skip = (s in mv)
+      if (s == "global") in_global = 1
+    }
+    in_global && tolower($0) ~ /^[[:space:]]*registry[[:space:]]+shares[[:space:]]*=/ { rs = 1; sub(/=.*/, "= yes") }
+    in_global && tolower($0) ~ /^[[:space:]]*include[[:space:]]*=[[:space:]]*registry[[:space:]]*$/ { inc = 1 }
+    !skip { print }
+    END { close_global() }
+  ' "$backup/smb.conf" | cat -s > "$CONF.new"
+  mv "$CONF.new" "$CONF"
+
+  testparm -s > /dev/null 2>&1 || rollback "testparm fails with the new smb.conf"
+  for s in "${move[@]}"; do
+    testparm -s --section-name="$s" 2> /dev/null > "$backup/share-$s.after"
+    cmp -s "$backup/share-$s.before" "$backup/share-$s.after" \
+      || rollback "share $s differs after the move ($(diff "$backup/share-$s.before" "$backup/share-$s.after" | tr '\n' ' '))"
+  done
+  smbcontrol all reload-config
+  say OK "shares are in the registry: $(net conf listshares | grep -vix global | tr '\n' ' ')"
+fi
+
+zmb_member_grant_disk_operator
+
+if [ "$samfscon" = 1 ]; then
+  inst_samfscon ad_member > /dev/null
+  say OK "SAMFSCON runs: https://${LXC_HOSTNAME:-$(hostname)}.${LXC_DOMAIN:-$(hostname -d)}:8444, sign in as a domain admin"
+fi
+INNER
