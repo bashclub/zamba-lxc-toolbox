@@ -151,8 +151,8 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
+NoNewPrivileges=true
 ReadWriteDirectories=${DATA_DIR}
-AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
