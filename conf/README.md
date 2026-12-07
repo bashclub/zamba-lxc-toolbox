@@ -347,3 +347,35 @@ Password of your mailbox
 VW_SMTP_PASSWORD='<yourEmailPassword>'
 ```
 
+### roster Section
+
+### ROSTER_SEED_ADMIN_USER
+Username seeded as the first admin on first start
+```bash
+ROSTER_SEED_ADMIN_USER="admin"
+```
+
+### ROSTER_ADDR
+Listen address of the Roster server (e.g. `:8443` or `:80`)
+```bash
+ROSTER_ADDR=":8443"
+```
+
+### ROSTER_BEHIND_PROXY
+Set to `true` when Roster sits behind a TLS-terminating reverse proxy (e.g. the host's HAProxy)
+```bash
+ROSTER_BEHIND_PROXY="false"
+```
+
+### ROSTER_SECURE_COOKIE
+Set to `true` together with `ROSTER_BEHIND_PROXY` to mark the session cookie Secure (HTTPS)
+```bash
+ROSTER_SECURE_COOKIE="false"
+```
+
+### ROSTER_EXTERNAL_URL
+Public URL, used in generated install commands and required for WebSocket origin checks behind a reverse proxy (e.g. `https://rmm.example.com`) - leave empty for plain internal use
+```bash
+ROSTER_EXTERNAL_URL=""
+```
+
