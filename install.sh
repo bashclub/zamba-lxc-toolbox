@@ -148,7 +148,7 @@ echo "Will now create LXC Container $LXC_NBR!";
 
 # Options for pct create, as an array so that values with spaces or
 # special characters (e.g. the root password) are passed unchanged
-pct_opts=( -unprivileged "$LXC_UNPRIVILEGED" -rootfs "$LXC_ROOTFS_STORAGE:$LXC_ROOTFS_SIZE,acl=1" )
+pct_opts=( -unprivileged "$LXC_UNPRIVILEGED" -features "nesting=$LXC_NESTING,keyctl=$LXC_KEYCTL" -rootfs "$LXC_ROOTFS_STORAGE:$LXC_ROOTFS_SIZE,acl=1" )
 if [ "$LXC_AUTOTAG" -gt 0 ]; then
   lxc_tags="${LXC_TAGS},${SERVICE_TAGS}"
   pct_opts+=( --tags "${lxc_tags%,}" )
@@ -255,7 +255,9 @@ fi
 pct start $LXC_NBR
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]]; then
   sleep 5
-  pct exec $LXC_NBR /usr/local/bin/smb-backup 7
+  # waits until samba answers after the restart
+  pct exec $LXC_NBR -- /usr/local/sbin/zmb-root-map --refresh || true
+  pct exec $LXC_NBR -- /usr/local/bin/smb-backup 7 || echo "WARNING: the first backup failed, see the messages above."
 fi
 
 if [ $preserve_install_scripts -eq 0 ]; then

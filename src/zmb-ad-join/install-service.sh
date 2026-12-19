@@ -117,9 +117,11 @@ inst_sysvol_sync
 
 ssh-keygen -q -f "$HOME/.ssh/id_rsa" -N "" -b 4096
 
+zmb_dc_services
 systemctl unmask samba-ad-dc
 systemctl enable samba-ad-dc
 systemctl restart samba-ad-dc
+systemctl restart chrony
 
 chmod +x /usr/bin/create-service-account
 

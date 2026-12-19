@@ -27,5 +27,11 @@ allow $(sipcalc ${LXC_IP} | grep -m1 "Network address" | rev | cut -d' ' -f1 | r
 ntpsigndsocket /var/lib/samba/ntp_signd
 EOF
 
+# chrony (_chrony) needs the socket of samba to sign the time for domain members
+if [ -d /var/lib/samba/ntp_signd ]; then
+  chgrp _chrony /var/lib/samba/ntp_signd
+  chmod 0750 /var/lib/samba/ntp_signd
+fi
+
 systemctl daemon-reload
 systemctl restart chrony

@@ -316,6 +316,24 @@ zmb_member_grant_disk_operator() {
     net sam rights grant "$name" SeDiskOperatorPrivilege
 }
 
+# Services around samba on a DC (zmb-ad, zmb-ad-join), before its first start
+zmb_dc_services() {
+    # chrony runs as _chrony and needs the socket of samba to sign the time
+    # for domain members (MS-SNTP); samba itself creates the directory for
+    # root only, but accepts another group
+    install -d -o root -g _chrony -m 0750 /var/lib/samba/ntp_signd
+
+    # samba ends with 127 when it is stopped: not a failure
+    install -d -m 0755 /etc/systemd/system/samba-ad-dc.service.d
+    printf '[Service]\nSuccessExitStatus=127\n' > /etc/systemd/system/samba-ad-dc.service.d/exit-status.conf
+
+    # the unit of debian is bound to smbd.service, which never runs on a DC
+    if [ -f /usr/lib/systemd/system/wsdd2.service ]; then
+        sed 's/smbd\.service/samba-ad-dc.service/g' /usr/lib/systemd/system/wsdd2.service > /etc/systemd/system/wsdd2.service
+    fi
+    systemctl daemon-reload
+}
+
 # Root mapping and hardening of a zamba samba container, see the scripts
 # zmb-root-map and zmb-harden (pushed by install.sh to /usr/local/sbin).
 zmb_finish() {

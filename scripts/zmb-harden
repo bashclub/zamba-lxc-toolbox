@@ -164,6 +164,15 @@ if [ -f "$CHRONY_CONF" ] && grep -qE '^[[:space:]]*bindcmdaddress[[:space:]]+' "
 elif [ -f "$CHRONY_CONF" ]; then
   say OK "chrony: command port only local"
 fi
+signd=/var/lib/samba/ntp_signd
+if [ $dc -eq 1 ] && [ -f "$CHRONY_CONF" ] && [ -d $signd ]; then
+  if [ "$(stat -c %G $signd)" = _chrony ]; then
+    say OK "chrony: may sign the time for domain members"
+  else
+    say INFO "chrony: no access to $signd, domain members get no signed time"
+    os_todo+=(ntp_signd)
+  fi
+fi
 
 if [ $check_only -eq 1 ]; then
   [ ${#todo[@]} -eq 0 ] && [ ${#os_todo[@]} -eq 0 ] && exit 0
@@ -278,6 +287,13 @@ if [[ " ${os_todo[*]} " == *" chrony "* ]]; then
   sed -i -E '/^[[:space:]]*bindcmdaddress[[:space:]]+/d' "$CHRONY_CONF"
   systemctl restart chrony 2> /dev/null || true
   say OK "chrony: command port only local"
+fi
+if [[ " ${os_todo[*]} " == *" ntp_signd "* ]]; then
+  if chgrp _chrony $signd && chmod 0750 $signd; then
+    say OK "chrony: may sign the time for domain members"
+  else
+    say WARN "chrony: the group of $signd could not be changed"
+  fi
 fi
 
 printf 'LEVEL=%s\nAES_ONLY=%s\n' "$level" "$aes_only" > "$STATE"

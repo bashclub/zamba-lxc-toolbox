@@ -71,7 +71,14 @@ workgroup=$(param workgroup)
 realm=$(param realm | tr '[:lower:]' '[:upper:]')
 
 # --- the administrator, found by its SID ---------------------------------------
-domain_sid=$(wbinfo -D "$workgroup" 2> /dev/null | awk '$1 == "SID" { print $3 }')
+# right after a (re)start of samba winbind needs a moment until it answers
+tries=30
+[ "$mode" = check ] && tries=1
+for ((i = 1; i <= tries; i++)); do
+  domain_sid=$(wbinfo -D "$workgroup" 2> /dev/null | awk '$1 == "SID" { print $3 }')
+  [ -n "$domain_sid" ] && wbinfo --sid-to-name "$domain_sid-500" > /dev/null 2>&1 && break
+  [ "$i" -lt "$tries" ] && sleep 2
+done
 [ -n "$domain_sid" ] || die "winbind does not know the domain $workgroup (is samba/winbind running and joined?)"
 admin_sid=$domain_sid-500
 admin=$(wbinfo --sid-to-name "$admin_sid" 2> /dev/null | sed -E 's/ [0-9]+$//; s/^[^\\/]*[\\/]//')
@@ -88,7 +95,12 @@ refresh_ticket () {
     rm -f "$tmp"
     say WARN "exporting the keytab of $admin@$realm failed, keeping the old one"
   fi
-  kinit -k -t "$KEYTAB" "$admin@$realm" || die "kinit with $KEYTAB failed"
+  local i err
+  for ((i = 1; i <= 15; i++)); do
+    err=$(kinit -k -t "$KEYTAB" "$admin@$realm" 2>&1) && return 0
+    [ "$i" -lt 15 ] && sleep 2
+  done
+  die "kinit with $KEYTAB failed: $err"
 }
 
 if [ "$mode" = refresh ]; then
