@@ -172,6 +172,10 @@ if [ $dc -eq 1 ] && [ -f "$CHRONY_CONF" ] && [ -d $signd ]; then
     say INFO "chrony: no access to $signd, domain members get no signed time"
     os_todo+=(ntp_signd)
   fi
+  # only a hint: the policy is for the whole domain, the admin decides
+  if [ -x /usr/local/sbin/zmb-ad-timesync-gpo ]; then
+    /usr/local/sbin/zmb-ad-timesync-gpo --check 2>&1 | tail -n 1 | sed 's/\] /] time of Windows clients: /'
+  fi
 fi
 
 if [ $check_only -eq 1 ]; then

@@ -1,0 +1,182 @@
+#!/bin/bash
+# zmb-ad-timesync-gpo: group policy for the signed time of samba DCs.
+#
+# From DC functional level 2012 on Windows asks for the time with the new
+# signature (MS-SNTP extended authenticator). Samba and chrony only know the
+# classic one (samba bug 14757): the request is not answered and the Windows
+# computers do not synchronize. The policy sets on all computers of the domain
+#   HKLM\SYSTEM\CurrentControlSet\Services\w32time\TimeProviders\NtpClient
+#   SignatureAuthAllowed = 0
+# so that they ask with the classic signature. The time stays signed, but with
+# MD5 instead of HMAC-SHA512. Windows DCs answer the classic request too.
+#
+# usage, as root on a samba DC: zmb-ad-timesync-gpo [--check | --revert | --remove] [--force]
+#   (none)    create the policy and link it to the domain; safe to run again
+#   --check   only show whether the domain needs it and has it
+#             (exit 1: needed, but missing)
+#   --revert  set the value back to 1 (the default of Windows) on all computers,
+#             once samba and chrony support the new signature
+#   --remove  delete the policy. The value stays on the computers: run --revert
+#             first and wait until all of them have applied it
+#   --force   create the policy below level 2012 too (before raising the level)
+#
+# Computers apply the policy at the next start, or with
+#   gpupdate /force && net stop w32time && net start w32time
+# The policy is written to the PDC emulator, the DC the sysvol is copied from.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -uo pipefail
+
+GPO_NAME="Zamba: time sync with classic signature"
+REG_KEY='SYSTEM\CurrentControlSet\Services\w32time\TimeProviders\NtpClient'
+REG_VALUE=SignatureAuthAllowed
+# registry extension of the group policy client + the administrative templates
+EXTENSIONS='[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
+
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 2; }
+
+mode=create force=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) mode=check ;;
+    --revert) mode=revert ;;
+    --remove) mode=remove ;;
+    --force) force=1 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+[[ $(testparm -s --parameter-name="server role" 2> /dev/null) == *"domain controller"* ]] || die "this is no samba AD DC"
+
+SAM=/var/lib/samba/private/sam.ldb
+attr () { # BASE ATTRIBUTE: first value from the local database
+  ldbsearch -H $SAM --cross-ncs -s base -b "$1" "$2" 2> /dev/null \
+    | sed -e ':a' -e '$!N;s/\n //;ta' -e 'P;D' | sed -n "s/^$2: //p" | head -n 1
+}
+
+domain_dn=$(attr "" defaultNamingContext)
+dc_level=$(attr "" domainControllerFunctionality)
+[ -n "$domain_dn" ] && [ -n "$dc_level" ] || die "cannot read $SAM"
+pdc_settings=$(attr "$domain_dn" fSMORoleOwner)
+pdc=$(attr "${pdc_settings#*,}" dNSHostName)
+[ -n "$pdc" ] || die "cannot find the PDC emulator of the domain"
+
+# Windows decides by the level of the DC it asks: 5 = 2012
+needed=0
+[ "$dc_level" -ge 5 ] && needed=1
+
+export KRB5CCNAME
+ccache=$(mktemp)
+tmp=$(mktemp -d)
+trap 'rm -rf "$ccache" "$tmp"' EXIT
+KRB5CCNAME="FILE:$ccache"
+principal=$(klist -k /root/admin.keytab 2> /dev/null | awk 'NR > 3 { print $2; exit }')
+[ -n "$principal" ] || die "/root/admin.keytab is missing (run zmb-root-map)"
+kinit -k -t /root/admin.keytab "$principal" || die "kinit as $principal failed"
+
+gpo_tool () { # COMMAND ARGS...: samba-tool gpo on the PDC emulator
+  local cmd=$1; shift
+  samba-tool gpo "$cmd" "$@" -H "ldap://$pdc" --use-kerberos=required
+}
+remote () { ldbsearch -H "ldap://$pdc" --use-kerberos=required "$@" 2> "$tmp/err"; }
+
+# an empty answer must not be taken for "no such policy"
+remote -b "CN=Policies,CN=System,$domain_dn" "(&(objectClass=groupPolicyContainer)(displayName=$GPO_NAME))" cn > "$tmp/gpo" \
+  || die "cannot read the policies of $pdc: $(tail -n 1 "$tmp/err")"
+mapfile -t guids < <(sed -n 's/^cn: //p' "$tmp/gpo")
+[ ${#guids[@]} -le 1 ] || die "there are ${#guids[@]} policies named \"$GPO_NAME\", delete the superfluous ones first"
+guid=${guids[0]:-}
+
+value="" linked=0
+if [ -n "$guid" ]; then
+  # the value as the computers read it, from Registry.pol in the sysvol
+  gpo_tool show "$guid" > "$tmp/show" || die "cannot read the policy $guid"
+  value=$(python3 -I - "$tmp/show" "$REG_VALUE" << 'EOF'
+import json, sys
+text = open(sys.argv[1]).read()
+start = text.find("[\n")
+for entry in json.loads(text[start:]) if start >= 0 else []:
+    if entry.get("valuename") == sys.argv[2]:
+        print(entry["data"])
+EOF
+  )
+  # gPLink: [LDAP://cn={GUID},...;OPTIONS], option 1 = link disabled
+  remote -s base -b "$domain_dn" gPLink | sed -e ':a' -e '$!N;s/\n //;ta' -e 'P;D' \
+    | grep -qiE "\[LDAP://cn=\{?${guid//[\{\}]/}\}?,[^];]*;[02]\]" && linked=1
+fi
+
+if [ $needed -eq 1 ]; then
+  say INFO "DC functional level 2012 or later: Windows asks with the new signature, which samba cannot answer"
+else
+  say INFO "DC functional level below 2012: Windows asks with the classic signature"
+fi
+if [ -z "$guid" ]; then
+  say INFO "policy \"$GPO_NAME\": not there"
+else
+  say INFO "policy \"$GPO_NAME\" $guid: $REG_VALUE = ${value:-not set}, $([ $linked -eq 1 ] && echo linked || echo "not linked") to the domain"
+fi
+
+set_value () { # VALUE
+  python3 -I -c 'import json, sys
+print(json.dumps([{"keyname": sys.argv[1], "valuename": sys.argv[2], "class": "MACHINE", "type": "REG_DWORD", "data": int(sys.argv[3])}]))' \
+    "$REG_KEY" "$REG_VALUE" "$1" > "$tmp/policy.json"
+  gpo_tool load "$guid" --content="$tmp/policy.json" --replace > "$tmp/out" 2>&1 || die "writing the policy failed: $(tail -n 3 "$tmp/out")"
+  # samba-tool registers the extension without the pair Windows writes, and
+  # for users too, who have no settings here
+  printf 'dn: CN=%s,CN=Policies,CN=System,%s\nchangetype: modify\nreplace: gPCMachineExtensionNames\ngPCMachineExtensionNames: %s\n-\nreplace: gPCUserExtensionNames\n' \
+    "$guid" "$domain_dn" "$EXTENSIONS" > "$tmp/ext.ldif"
+  ldbmodify -H "ldap://$pdc" --use-kerberos=required "$tmp/ext.ldif" > "$tmp/out" 2>&1 || die "registering the extension failed: $(tail -n 1 "$tmp/out")"
+}
+
+case $mode in
+  check)
+    if [ "$value" = 0 ] && [ $linked -eq 1 ]; then
+      say OK "the computers of the domain ask with the classic signature"
+    elif [ $needed -eq 1 ]; then
+      say WARN "Windows computers get no time from samba DCs: run $(basename "$0")"
+      exit 1
+    else
+      say OK "no policy needed"
+    fi
+    ;;
+  create)
+    if [ $needed -eq 0 ] && [ $force -eq 0 ]; then
+      say OK "no policy needed, nothing changed (--force creates it anyway)"
+      exit 0
+    fi
+    if [ -z "$guid" ]; then
+      gpo_tool create "$GPO_NAME" > "$tmp/out" 2>&1 || die "creating the policy failed: $(tail -n 3 "$tmp/out")"
+      guid=$(grep -oE '\{[0-9A-Fa-f-]{36}\}' "$tmp/out" | head -n 1)
+      [ -n "$guid" ] || die "samba-tool returned no GUID: $(cat "$tmp/out")"
+      say OK "policy created: $guid"
+    fi
+    if [ "$value" != 0 ]; then
+      set_value 0
+      say OK "$REG_VALUE = 0"
+    fi
+    if [ $linked -eq 0 ]; then
+      gpo_tool setlink "$domain_dn" "$guid" > "$tmp/out" 2>&1 || die "linking the policy failed: $(tail -n 3 "$tmp/out")"
+      say OK "linked to $domain_dn"
+    fi
+    say OK "the computers apply the policy at the next start (or: gpupdate /force, then restart w32time)"
+    ;;
+  revert)
+    [ -n "$guid" ] || die "there is no policy to revert"
+    [ "$value" = 1 ] || set_value 1
+    say OK "$REG_VALUE = 1: the computers go back to the new signature at the next start"
+    [ $needed -eq 1 ] && say WARN "they get no time from samba DCs any more, unless samba and chrony support it by now"
+    ;;
+  remove)
+    [ -n "$guid" ] || { say OK "there is no policy to remove"; exit 0; }
+    if [ "$value" != 1 ] && [ $force -eq 0 ]; then
+      die "the value 0 would stay on the computers: run --revert first and wait until they have applied it (or --remove --force)"
+    fi
+    gpo_tool del "$guid" > "$tmp/out" 2>&1 || die "deleting the policy failed: $(tail -n 3 "$tmp/out")"
+    say OK "policy deleted"
+    ;;
+esac
+exit 0

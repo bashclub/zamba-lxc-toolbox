@@ -8,7 +8,7 @@
 #   scripts/zmb-update-tools CTID [--harden base|strict]
 #
 # Pushed to /usr/local/sbin: zmb-root-map, zmb-harden, and on DCs also
-# zmb-ad-takeover and /usr/bin/create-service-account.
+# zmb-ad-takeover, zmb-ad-timesync-gpo and /usr/bin/create-service-account.
 
 set -euo pipefail
 
@@ -39,6 +39,7 @@ fi
 pct push "$ctid" scripts/zmb-harden /usr/local/sbin/zmb-harden --perms 0750
 if [ $dc -eq 1 ]; then
   pct push "$ctid" scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
+  pct push "$ctid" scripts/zmb-ad-timesync-gpo /usr/local/sbin/zmb-ad-timesync-gpo --perms 0750
   pct push "$ctid" scripts/create-service-account /usr/bin/create-service-account --perms 0755
 fi
 echo "tools pushed to container $ctid"

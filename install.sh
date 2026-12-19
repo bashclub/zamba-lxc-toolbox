@@ -224,6 +224,7 @@ done
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]]; then
   pct push $LXC_NBR scripts/create-service-account /usr/bin/create-service-account
   pct push $LXC_NBR scripts/zmb-ad-takeover /usr/local/sbin/zmb-ad-takeover --perms 0750
+  pct push $LXC_NBR scripts/zmb-ad-timesync-gpo /usr/local/sbin/zmb-ad-timesync-gpo --perms 0750
 fi
 if [[ $service == "zmb-ad" ]] || [[ $service == "zmb-ad-join" ]] || [[ $service == "zmb-member" ]] || [[ $service == "zmb-cups" ]]; then
   pct push $LXC_NBR scripts/zmb-root-map /usr/local/sbin/zmb-root-map --perms 0750

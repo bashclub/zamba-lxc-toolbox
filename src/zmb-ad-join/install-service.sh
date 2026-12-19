@@ -130,3 +130,7 @@ inst_smb_backup
 
 # root = domain administrator, hardening (ZMB_HARDENING)
 zmb_finish
+
+# from functional level 2012 on Windows clients need a policy to get their
+# time from a samba DC: only a hint, it changes the whole domain
+/usr/local/sbin/zmb-ad-timesync-gpo --check || true

@@ -659,4 +659,7 @@ if [ -z "$remove_dc" ]; then
      or switch it off for good, then: $0 --remove-dc OLD-DC-NAME
 EOF
 fi
+if [ -x /usr/local/sbin/zmb-ad-timesync-gpo ] && ! /usr/local/sbin/zmb-ad-timesync-gpo --check > /dev/null 2>&1; then
+  echo "  Time: Windows clients get no signed time from samba at this functional level, run zmb-ad-timesync-gpo (--help)"
+fi
 echo "  Check: samba-tool dbcheck --cross-ncs"
