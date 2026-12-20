@@ -244,3 +244,21 @@ ZBX_ADDR=zabbix.zmb.rocks:10051
 FS_FIRSTNAME=Max
 FS_LASTNAME=Mustermann
 FS_EMAIL=mail@zmb.rocks
+
+############### roster Section ###############
+
+# Username seeded as the first admin on first start
+ROSTER_SEED_ADMIN_USER="admin"
+
+# Listen address (e.g. :8443 or :80)
+ROSTER_ADDR=":8443"
+
+# Set to true when Roster sits behind a TLS-terminating reverse proxy (e.g. the host's HAProxy)
+ROSTER_BEHIND_PROXY="false"
+
+# Set to true together with ROSTER_BEHIND_PROXY to mark the session cookie Secure (HTTPS)
+ROSTER_SECURE_COOKIE="false"
+
+# Public URL, used in generated install commands and required for WebSocket origin checks
+# behind a reverse proxy (e.g. https://rmm.example.com) - leave empty for plain internal use
+ROSTER_EXTERNAL_URL=""
