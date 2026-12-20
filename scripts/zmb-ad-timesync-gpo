@@ -80,7 +80,8 @@ kinit -k -t /root/admin.keytab "$principal" || die "kinit as $principal failed"
 
 gpo_tool () { # COMMAND ARGS...: samba-tool gpo on the PDC emulator
   local cmd=$1; shift
-  samba-tool gpo "$cmd" "$@" -H "ldap://$pdc" --use-kerberos=required
+  # --use-krb5-ccache: with KRB5CCNAME alone the SMB part asks for a password
+  samba-tool gpo "$cmd" "$@" -H "ldap://$pdc" --use-kerberos=required --use-krb5-ccache="$KRB5CCNAME" < /dev/null
 }
 remote () { ldbsearch -H "ldap://$pdc" --use-kerberos=required "$@" 2> "$tmp/err"; }
 

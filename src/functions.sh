@@ -170,7 +170,10 @@ ccache=$(mktemp)
 principal=$(klist -k "$KEYTAB" 2>/dev/null | awk 'NR > 3 { print $2; exit }')
 if [ -n "$principal" ] \
    && KRB5CCNAME="FILE:$ccache" kinit -k -t "$KEYTAB" "$principal" \
-   && KRB5CCNAME="FILE:$ccache" samba-tool domain backup online --targetdir="$BACKUP_DIR/online" --server="$SERVER" --use-kerberos=required ; then
+   && samba-tool domain backup online --targetdir="$BACKUP_DIR/online" --server="$SERVER" \
+        --use-kerberos=required --use-krb5-ccache="FILE:$ccache" < /dev/null ; then
+  # --use-krb5-ccache, not KRB5CCNAME: with KRB5CCNAME alone the SMB part
+  # (sysvol) asks for the password on a terminal, e.g. in install.sh
   echo "$(date) Finished samba-ad-dc online backup. Cleaning up old online backups..."
   prune online
 else
