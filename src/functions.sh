@@ -141,6 +141,13 @@ inst_smb_backup() {
 BACKUP_DIR=/${LXC_SHAREFS_MOUNTPOINT}
 SERVER=${LXC_HOSTNAME}.${LXC_DOMAIN}
 KEYTAB=/root/admin.keytab
+# Offline backup (samba bug 15668: with samba running it can hang for good,
+# while samba writes to sam.ldb):
+#   stop  stop samba-ad-dc for the offline backup, start it again (default)
+#   live  back up while samba runs, stopped after OFFLINE_TIMEOUT
+#   off   online backup only
+OFFLINE=stop
+OFFLINE_TIMEOUT=30m
 EOF
 
     cat << 'EOF' > /usr/local/bin/smb-backup
@@ -155,6 +162,21 @@ keep=${1:-7}
 if ! [[ "$keep" =~ ^[1-9][0-9]*$ ]]; then
   echo "usage: $0 [KEEP]   KEEP: number of backups to keep, at least 1" >&2
   exit 2
+fi
+
+# settings files of older installations have no OFFLINE
+OFFLINE=${OFFLINE:-stop}
+OFFLINE_TIMEOUT=${OFFLINE_TIMEOUT:-30m}
+case $OFFLINE in
+  stop|live|off) ;;
+  *) echo "OFFLINE=$OFFLINE in /etc/default/smb-backup: stop, live or off" >&2; exit 2 ;;
+esac
+
+# a hanging run must not pile up behind it
+exec 9> /run/smb-backup.lock
+if ! flock -n 9; then
+  echo "$(date) smb-backup runs already, nothing done"
+  exit 1
 fi
 
 rc=0
@@ -183,14 +205,41 @@ fi
 KRB5CCNAME="FILE:$ccache" kdestroy -q 2> /dev/null
 rm -f "$ccache"
 
+[ "$OFFLINE" = off ] && exit $rc
+
+stopped=0
+start_samba () {
+  [ $stopped -eq 1 ] || return 0
+  stopped=0
+  # 9>&-: samba must not keep the lock of this run
+  systemctl start samba-ad-dc 9>&- && echo "$(date) samba-ad-dc started again" \
+    || { echo "$(date) ERROR: samba-ad-dc does not start again"; rc=$((rc + 1)); }
+}
+trap 'start_samba' EXIT
+trap 'exit 1' INT TERM HUP
+if [ "$OFFLINE" = stop ] && systemctl -q is-active samba-ad-dc; then
+  echo "$(date) Stopping samba-ad-dc for the offline backup"
+  stopped=1
+  systemctl stop samba-ad-dc
+fi
+
 echo "$(date) Starting samba-ad-dc offline backup"
-if samba-tool domain backup offline --targetdir="$BACKUP_DIR/offline" ; then
+timeout -k 60 "$OFFLINE_TIMEOUT" samba-tool domain backup offline --targetdir="$BACKUP_DIR/offline" < /dev/null
+orc=$?
+if [ $orc -eq 0 ]; then
   echo "$(date) Finished samba-ad-dc offline backup. Cleaning up old offline backups..."
   prune offline
+elif [ $orc -eq 124 ] || [ $orc -eq 137 ]; then
+  # the copy hangs in a lock of sam.ldb (samba bug 15668): end it, so samba
+  # gets the lock back
+  pkill -KILL -x mdb_copy 2> /dev/null
+  echo "$(date) samba-ad-dc offline backup stopped after $OFFLINE_TIMEOUT (samba bug 15668, see OFFLINE in /etc/default/smb-backup)"
+  rc=$((rc + 1))
 else
   echo "$(date) samba-ad-dc offline backup failed"
   rc=$((rc + 1))
 fi
+start_samba
 
 exit $rc
 EOF
