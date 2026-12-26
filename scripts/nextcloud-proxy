@@ -1,0 +1,86 @@
+#!/bin/bash
+# nextcloud-proxy: tells an existing nextcloud container of the toolbox which
+# reverse proxies stand in front of it (#122).
+#
+#   - nginx takes the client address from X-Forwarded-For of these proxies
+#     (set_real_ip_from) and uses the DNS server of the container as resolver
+#   - nextcloud gets trusted_proxies and forwarded_for_headers
+# Without it the brute force protection of nextcloud sees only the address of
+# the proxy and slows down every user after a few failed logins.
+#
+# Run it on the Proxmox host, from the directory of the toolbox:
+#   scripts/nextcloud-proxy CTID PROXY[,PROXY...]   set the proxies
+#   scripts/nextcloud-proxy CTID --check            only show the state
+#   scripts/nextcloud-proxy CTID --none             no proxy in front
+# PROXY is an IP address or a network (CIDR).
+
+set -euo pipefail
+
+usage () { sed -n '11,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -eq 2 ] || usage
+ctid=$1 arg=$2
+case $arg in
+  --check|--none) ;;
+  -*) usage ;;
+  *) [[ $arg =~ ^[0-9a-fA-F.:/,\ ]+$ ]] || { echo "not an address or network: $arg" >&2; exit 2; } ;;
+esac
+
+pct exec "$ctid" -- bash -s "$arg" << 'INNER'
+set -euo pipefail
+arg=$1
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+NGINX=/etc/nginx/nginx.conf
+OCC=(sudo -u www-data /usr/bin/php /var/www/nextcloud/occ)
+[ -f /var/www/nextcloud/occ ] || die "no nextcloud in /var/www/nextcloud"
+[ -f $NGINX ] || die "$NGINX is missing"
+
+nginx_proxies=$(awk '$1 == "set_real_ip_from" { sub(/;$/, "", $2); if ($2 != "127.0.0.1") print $2 }' $NGINX | xargs)
+nc_proxies=$("${OCC[@]}" config:system:get trusted_proxies 2> /dev/null | xargs || true)
+say INFO "nginx set_real_ip_from: ${nginx_proxies:-none}"
+say INFO "nextcloud trusted_proxies: ${nc_proxies:-none}"
+say INFO "nginx resolver: $(awk '$1 == "resolver" { print $2 }' $NGINX)"
+[ "$arg" = --check ] && exit 0
+
+proxies=""
+[ "$arg" = --none ] || proxies=$(echo "$arg" | tr ',' ' ' | xargs)
+dns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf)
+[ -n "$dns" ] || die "no nameserver in /etc/resolv.conf"
+
+backup=/var/backups/nextcloud-proxy/$(date +%Y%m%d-%H%M%S)
+install -d -m 0700 "$backup"
+cp -p $NGINX "$backup/"
+cp -p /var/www/nextcloud/config/config.php "$backup/"
+
+# set_real_ip_from 127.0.0.1 stays, the proxies follow it; the old resolver
+# was the proxy address, it becomes the DNS server of the container
+tmp=$(mktemp)
+awk -v proxies="$proxies" -v dns="$dns" '
+  $1 == "set_real_ip_from" && $2 != "127.0.0.1;" { next }
+  /^[ \t]*# (optional, set reverse proxy ip|set_real_ip_from)/ { next }
+  $1 == "set_real_ip_from" { print; n = split(proxies, p, " "); for (i = 1; i <= n; i++) print "  set_real_ip_from " p[i] ";"; next }
+  $1 == "resolver" { sub(/resolver[ \t]+[^ \t;]+/, "resolver " dns) }
+  { print }
+' $NGINX > "$tmp"
+cat "$tmp" > $NGINX
+rm -f "$tmp"
+if ! nginx -t > "$backup/nginx-t.log" 2>&1; then
+  cp -p "$backup/nginx.conf" $NGINX
+  die "nginx -t failed, $NGINX restored (see $backup/nginx-t.log)"
+fi
+systemctl reload nginx
+
+"${OCC[@]}" config:system:delete trusted_proxies > /dev/null
+i=0
+for p in $proxies; do
+  "${OCC[@]}" config:system:set trusted_proxies $i --value="$p" > /dev/null
+  i=$((i + 1))
+done
+if [ $i -gt 0 ]; then
+  "${OCC[@]}" config:system:set forwarded_for_headers 0 --value=HTTP_X_FORWARDED_FOR > /dev/null
+else
+  "${OCC[@]}" config:system:delete forwarded_for_headers > /dev/null
+fi
+say OK "proxies: ${proxies:-none}, resolver: $dns (backup in $backup)"
+INNER

@@ -23,6 +23,15 @@ generate_dhparam
 
 mv /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak
 
+# reverse proxies in front of nextcloud (NEXTCLOUD_REVPROX, comma or space
+# separated): nginx and nextcloud take the client address from X-Forwarded-For,
+# so the brute force protection slows down the attacker, not the proxy (#122)
+nc_proxies=$(echo "${NEXTCLOUD_REVPROX:-}" | tr ',' ' ')
+realip_from=""
+for p in $nc_proxies; do
+  realip_from+="  set_real_ip_from $p;"$'\n'
+done
+
 cat > /etc/nginx/nginx.conf <<EOF
 user www-data;
 worker_processes auto;
@@ -49,9 +58,7 @@ http {
   access_log /var/log/nginx/access.log;
   error_log /var/log/nginx/error.log warn;
   set_real_ip_from 127.0.0.1;
-  # optional, set reverse proxy ip, if used:
-  # set_real_ip_from $NEXTCLOUD_REVPROX;
-  real_ip_header X-Forwarded-For;
+${realip_from}  real_ip_header X-Forwarded-For;
   real_ip_recursive on;
   include /etc/nginx/mime.types;
   default_type application/octet-stream;
@@ -64,7 +71,7 @@ http {
   keepalive_timeout 65;
   reset_timedout_connection on;
   server_tokens off;
-  resolver $NEXTCLOUD_REVPROX valid=30s;
+  resolver ${LXC_DNS%%/*} valid=30s;
   resolver_timeout 5s;
   include /etc/nginx/conf.d/*.conf;
 }
@@ -490,6 +497,14 @@ EOF
 /root/permissions.sh
 
 sudo -u www-data /usr/bin/cp /var/www/nextcloud/config/config.php /var/www/nextcloud/config/config.php.bak
+i=0
+for p in $nc_proxies; do
+  sudo -u www-data /usr/bin/php /var/www/nextcloud/occ config:system:set trusted_proxies $i --value="$p"
+  i=$((i + 1))
+done
+if [ $i -gt 0 ]; then
+  sudo -u www-data /usr/bin/php /var/www/nextcloud/occ config:system:set forwarded_for_headers 0 --value=HTTP_X_FORWARDED_FOR
+fi
 sudo -u www-data /usr/bin/php /var/www/nextcloud/occ app:disable survey_client
 sudo -u www-data /usr/bin/php /var/www/nextcloud/occ app:disable firstrunwizard
 sudo -u www-data /usr/bin/php /var/www/nextcloud/occ app:enable admin_audit

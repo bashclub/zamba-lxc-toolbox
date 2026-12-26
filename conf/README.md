@@ -247,7 +247,7 @@ Defines the data directory, which will be createt under LXC_SHAREFS_MOUNTPOINT
 NEXTCLOUD_DATA="nc_data"
 ```
 ### NEXTCLOUD_REVPROX
-Defines the trusted reverse proxy, which will enable the detection of source ip to fail2ban
+Reverse proxies in front of nextcloud (comma separated, empty: none). nginx and nextcloud take the client address from X-Forwarded-For, so the brute force protection of nextcloud blocks the client and not the proxy.
 ```bash
 NEXTCLOUD_REVPROX="192.168.100.254"
 ```
