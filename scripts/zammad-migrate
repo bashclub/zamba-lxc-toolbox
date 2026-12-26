@@ -1,0 +1,132 @@
+#!/bin/bash
+# zammad-migrate: moves the data of an old zammad container of the toolbox
+# (apt package zammad) into a new one with podman quadlets (#156: the apt
+# repository of zammad is signed with a SHA1 key, debian 13 refuses it, so
+# the old containers get no updates any more).
+#
+#   1. install the new container: install.sh with the service zammad
+#   2. scripts/zammad-migrate OLD_CTID NEW_CTID
+#
+#   - stops zammad in the old container, saves the database (pg_dump) and
+#     /opt/zammad/storage there in /root/zammad-migrate
+#   - replaces the database and the files of the new container with them;
+#     zammad-init brings the database to the version of the new container,
+#     the search index is built again
+#   - success: zammad stays stopped and disabled in the old container (it
+#     must not fetch mails any more), the old container keeps all its data
+#   - failure: zammad starts again in the old container
+# Afterwards move the name (DNS) or the IP address to the new container and
+# shut the old one down. The new container must run the same or a newer
+# release of zammad than the old one.
+#
+# Run it on the Proxmox host:
+#   scripts/zammad-migrate OLD_CTID NEW_CTID [--check]
+#     --check  only show what would be done
+
+set -euo pipefail
+
+usage () { sed -n '22,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -ge 2 ] && [ $# -le 3 ] || usage
+old=$1 new=$2 check=0
+[ $# -eq 3 ] && { [ "$3" = --check ] || usage; check=1; }
+[ "$old" != "$new" ] || usage
+
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+die () { say ERROR "$*" >&2; exit 1; }
+
+# --- the old container: zammad from the apt package --------------------------
+read -r old_version old_db < <(pct exec "$old" -- bash -c '
+  v=$(dpkg-query -W -f "\${Version}" zammad 2> /dev/null) || exit 1
+  db=$(awk "/^production:/ {p = 1} p && \$1 == \"database:\" {print \$2; exit}" /opt/zammad/config/database.yml 2> /dev/null)
+  echo "$v ${db:-zammad_production}"' < /dev/null) || die "no zammad package in container $old"
+
+# --- the new container: zammad as quadlets ------------------------------------
+pct exec "$new" -- test -f /etc/containers/systemd/zammad-railsserver.container < /dev/null \
+  || die "container $new has no zammad quadlets: install it with install.sh (service zammad) first"
+new_version=$(pct exec "$new" -- podman exec zammad-railsserver cat /opt/zammad/VERSION < /dev/null 2> /dev/null | tr -d '\r') \
+  || die "zammad-railsserver does not run in container $new"
+
+line () { [[ $1 =~ ^([0-9]+)\.([0-9]+) ]] && echo $((BASH_REMATCH[1] * 1000 + BASH_REMATCH[2])); }
+ol=$(line "$old_version") nl=$(line "$new_version")
+[ -n "$ol" ] && [ -n "$nl" ] || die "cannot compare the versions $old_version and $new_version"
+[ "$nl" -ge "$ol" ] || die "the new container runs zammad $new_version, older than $old_version in the old one"
+
+counts_old () {
+  pct exec "$old" -- su postgres -c "psql -d '$old_db' -Atc 'SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM tickets), (SELECT count(*) FROM ticket_articles)'" < /dev/null | tr '|' ' '
+}
+counts_new () {
+  pct exec "$new" -- podman exec zammad-postgresql psql -U postgres -d zammad_production -Atc \
+    'SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM tickets), (SELECT count(*) FROM ticket_articles)' < /dev/null | tr '|' ' '
+}
+before=$(counts_old) || die "cannot read the database $old_db in container $old"
+say INFO "old: container $old, zammad $old_version, database $old_db (users tickets articles: $before)"
+say INFO "new: container $new, zammad $new_version; its database and files are replaced"
+[ $check -eq 1 ] && exit 0
+
+# --- save the old data ----------------------------------------------------------
+say INFO "stopping zammad in container $old"
+pct exec "$old" -- systemctl stop zammad < /dev/null
+new_touched=0
+restart_old () {
+  say ERROR "$1"
+  # only one zammad may fetch mails
+  [ $new_touched -eq 1 ] && pct exec "$new" -- systemctl stop zammad-nginx zammad-backup zammad-websocket \
+    zammad-scheduler zammad-railsserver < /dev/null && say INFO "zammad is stopped in container $new"
+  pct exec "$old" -- systemctl start zammad < /dev/null && say INFO "zammad runs again in container $old"
+  exit 1
+}
+pct exec "$old" -- bash -c "set -e; install -d -m 0700 /root/zammad-migrate
+  su postgres -c \"pg_dump -Fc -d '$old_db'\" > /root/zammad-migrate/zammad.dump
+  tar -C /opt/zammad -cf /root/zammad-migrate/storage.tar storage" < /dev/null \
+  || restart_old "saving the database or the files in container $old failed"
+say OK "database and files saved in container $old: /root/zammad-migrate"
+
+tmp=$(mktemp -d /var/tmp/zammad-migrate.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+for f in zammad.dump storage.tar; do
+  pct pull "$old" "/root/zammad-migrate/$f" "$tmp/$f" && pct push "$new" "$tmp/$f" "/root/zammad-migrate-$f" \
+    || restart_old "copying $f from container $old to $new failed"
+done
+
+# --- restore in the new container -------------------------------------------------
+new_touched=1
+pct exec "$new" -- bash -s << 'INNER' || restart_old "restoring in container $new failed, see above"
+set -euo pipefail
+say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
+apps="zammad-nginx zammad-backup zammad-websocket zammad-scheduler zammad-railsserver"
+systemctl stop $apps
+psql () { podman exec -i zammad-postgresql psql -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
+psql -d postgres -c 'DROP DATABASE zammad_production' < /dev/null
+psql -d postgres -c 'CREATE DATABASE zammad_production OWNER zammad' < /dev/null
+podman exec -i zammad-postgresql pg_restore -U postgres -d zammad_production --no-owner --role=zammad --exit-on-error \
+  < /root/zammad-migrate-zammad.dump
+say OK "database restored"
+
+storage=$(podman volume inspect --format '{{.Mountpoint}}' zammad-storage)
+owner=$(stat -c %u:%g "$storage")
+find "$storage" -mindepth 1 -delete
+tar -C "$storage" --strip-components=1 -xf /root/zammad-migrate-storage.tar
+chown -R "$owner" "$storage"
+rm -f /root/zammad-migrate-zammad.dump /root/zammad-migrate-storage.tar
+say OK "files restored"
+
+# migrations to the release of this container
+systemctl restart zammad-init
+systemctl start $apps
+code=000
+for _ in $(seq 1 120); do
+  code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/ || true)
+  [ "$code" = 200 ] && break
+  sleep 5
+done
+[ "$code" = 200 ] || { say ERROR "zammad does not answer (last answer $code)"; exit 1; }
+say INFO "building the search index"
+podman exec zammad-railsserver bundle exec rake zammad:searchindex:rebuild < /dev/null > /dev/null
+INNER
+
+after=$(counts_new) || restart_old "cannot read the database in container $new"
+[ "$after" = "$before" ] || restart_old "users tickets articles: $before in the old, $after in the new container"
+pct exec "$old" -- systemctl disable zammad < /dev/null > /dev/null 2>&1 || true
+say OK "zammad $new_version runs in container $new with the data of $old (users tickets articles: $after)"
+say INFO "zammad stays stopped in container $old (systemctl enable --now zammad starts it again), its data is unchanged"
+say INFO "next: move the name or the IP address to container $new, then shut container $old down"

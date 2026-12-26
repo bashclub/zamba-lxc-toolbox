@@ -682,6 +682,227 @@ EOF
     systemctl enable --now podman-auto-update.timer
 }
 
+#### zammad as podman quadlets ####
+# The services of the docker-compose.yml of zammad (github.com/zammad/
+# zammad-docker-compose) as quadlets in the network zammad: postgresql, redis,
+# memcached, elasticsearch, init (migrations, search index), railsserver,
+# scheduler, websocket, nginx (http on 127.0.0.1:8080) and the daily backup
+# (volume zammad-backup). TLS on 443 terminates in the nginx of the container
+# (snakeoil certificate). Settings in /etc/zammad/{postgresql,zammad}.env;
+# existing files are kept, so it can run again (scripts/zammad-migrate).
+# ZAMMAD_VERSION: release line of ghcr.io/zammad/zammad (default 7.3), patch
+# releases come with podman-auto-update.timer.
+# usage: inst_zammad_quadlets [db-only]
+#   db-only: only the database and its neighbours start, the caller restores
+#   a database before zammad starts
+inst_zammad_quadlets() {
+    local version=${ZAMMAD_VERSION:-7.3} es=${ZAMMAD_ES_VERSION:-9.6.0} q=/etc/containers/systemd
+    local fqdn=${LXC_HOSTNAME}.${LXC_DOMAIN}
+    DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" podman nginx ssl-cert curl
+    install -d -m 0700 /etc/zammad
+    if [ ! -f /etc/zammad/zammad.env ]; then
+        local pg_pass
+        pg_pass=$(openssl rand -hex 24)
+        cat << EOF > /etc/zammad/postgresql.env
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+ZAMMAD_DB=zammad_production
+ZAMMAD_DB_USER=zammad
+ZAMMAD_DB_PASS=$pg_pass
+EOF
+        cat << EOF > /etc/zammad/zammad.env
+POSTGRESQL_HOST=zammad-postgresql
+POSTGRESQL_PORT=5432
+POSTGRESQL_DB=zammad_production
+POSTGRESQL_USER=zammad
+POSTGRESQL_PASS=$pg_pass
+POSTGRESQL_OPTIONS=?pool=50
+POSTGRESQL_DB_CREATE=false
+REDIS_URL=redis://zammad-redis:6379
+MEMCACHE_SERVERS=zammad-memcached:11211
+ELASTICSEARCH_ENABLED=true
+ELASTICSEARCH_SCHEMA=http
+ELASTICSEARCH_HOST=zammad-elasticsearch
+ELASTICSEARCH_PORT=9200
+# the nginx of the container terminates TLS
+NGINX_SERVER_SCHEME=https
+ZAMMAD_HTTP_TYPE=https
+ZAMMAD_FQDN=$fqdn
+TZ=${LXC_TIMEZONE:-Europe/Berlin}
+# daily backup into the volume zammad-backup
+BACKUP_DIR=/var/tmp/zammad
+BACKUP_TIME=03:00
+HOLD_DAYS=10
+EOF
+        chmod 0600 /etc/zammad/*.env
+    fi
+    # creates the role and the database of zammad, as in the compose file:
+    # the role is no superuser and owns only its database
+    install -d -m 0755 /etc/zammad/initdb
+    cat << 'EOF' > /etc/zammad/initdb/10-create-zammad-role.sh
+#!/bin/bash
+set -o errexit -o pipefail
+if [ "${ZAMMAD_DB_USER}" = "${POSTGRES_USER}" ]; then
+  echo "ZAMMAD_DB_USER and POSTGRES_USER must differ, the latter is a superuser" >&2
+  exit 1
+fi
+psql --variable ON_ERROR_STOP=1 --username "${POSTGRES_USER}" --dbname "${POSTGRES_DB:-$POSTGRES_USER}" \
+     --variable role="${ZAMMAD_DB_USER}" --variable pass="${ZAMMAD_DB_PASS}" --variable db="${ZAMMAD_DB}" << 'EOSQL'
+CREATE ROLE :"role" LOGIN PASSWORD :'pass';
+CREATE DATABASE :"db" OWNER :"role";
+EOSQL
+EOF
+    chmod 0755 /etc/zammad/initdb/10-create-zammad-role.sh
+
+    install -d -m 0755 "$q"
+    cat << 'EOF' > "$q/zammad.network"
+# written by the zamba-lxc-toolbox (inst_zammad_quadlets)
+[Network]
+NetworkName=zammad
+EOF
+
+    # zq NAME DESCRIPTION IMAGE AFTER [LINES]: one quadlet of the stack
+    zq() {
+        local name=$1 desc=$2 image=$3 after=$4 lines=${5:-} unit
+        {
+            printf '# written by the zamba-lxc-toolbox (inst_zammad_quadlets)\n[Unit]\nDescription=zammad %s\n' "$desc"
+            for unit in $after; do
+                printf 'Requires=%s.service\nAfter=%s.service\n' "$unit" "$unit"
+            done
+            printf '\n[Container]\nImage=%s\nContainerName=%s\nAutoUpdate=registry\nNetwork=zammad.network\n' "$image" "$name"
+            [ -n "$lines" ] && printf '%s\n' "$lines"
+            printf '\n[Service]\nRestart=always\nTimeoutStartSec=900\n\n[Install]\nWantedBy=multi-user.target\n'
+        } > "$q/$name.container"
+    }
+    local app="ghcr.io/zammad/zammad:$version"
+    local app_env="EnvironmentFile=/etc/zammad/zammad.env
+RunInit=true
+Volume=zammad-storage:/opt/zammad/storage
+Volume=zammad-backup:/var/tmp/zammad:ro"
+    local deps="zammad-postgresql zammad-redis zammad-memcached zammad-elasticsearch"
+
+    zq zammad-postgresql database docker.io/library/postgres:17-alpine "" \
+"EnvironmentFile=/etc/zammad/postgresql.env
+Exec=postgres -c max_connections=200
+ShmSize=256m
+Volume=zammad-postgresql:/var/lib/postgresql/data
+Volume=/etc/zammad/initdb:/docker-entrypoint-initdb.d:ro
+HealthCmd=psql -h 127.0.0.1 -U zammad -d zammad_production -qAtc 'SELECT 1'
+HealthInterval=30s
+HealthRetries=5
+HealthTimeout=5s
+HealthStartupCmd=psql -h 127.0.0.1 -U zammad -d zammad_production -qAtc 'SELECT 1'
+HealthStartupInterval=2s
+HealthStartupRetries=150
+Notify=healthy"
+    zq zammad-redis cache docker.io/library/redis:8-alpine "" \
+"Volume=zammad-redis:/data
+HealthCmd=redis-cli ping
+HealthInterval=30s
+HealthStartupCmd=redis-cli ping
+HealthStartupInterval=2s
+HealthStartupRetries=60
+Notify=healthy"
+    zq zammad-memcached memcached docker.io/library/memcached:1.6-alpine "" \
+"Exec=memcached -m 256M
+HealthCmd=nc -z 127.0.0.1 11211
+HealthInterval=30s
+HealthStartupCmd=nc -z 127.0.0.1 11211
+HealthStartupInterval=2s
+HealthStartupRetries=60
+Notify=healthy"
+    # single-node: no bootstrap checks (vm.max_map_count cannot be raised in
+    # a container); no mmap for the same reason
+    zq zammad-elasticsearch "search index" "docker.io/library/elasticsearch:$es" "" \
+"Environment=discovery.type=single-node
+Environment=xpack.security.enabled=false
+Environment=node.store.allow_mmap=false
+Environment=\"ES_JAVA_OPTS=${ZAMMAD_ES_JAVA_OPTS:--Xms1g -Xmx1g}\"
+Volume=zammad-elasticsearch:/usr/share/elasticsearch/data
+HealthCmd=curl -sf http://127.0.0.1:9200/_cluster/health
+HealthInterval=30s
+HealthStartupCmd=curl -sf http://127.0.0.1:9200/_cluster/health
+HealthStartupInterval=5s
+HealthStartupRetries=120
+Notify=healthy"
+    # init: database migrations and search index, then it ends
+    zq zammad-init "init (migrations, search index)" "$app" "$deps" \
+"$app_env
+Exec=zammad-init
+User=0:0"
+    sed -i 's/^Restart=always$/Type=oneshot\nRemainAfterExit=yes/' "$q/zammad-init.container"
+    zq zammad-railsserver "rails server" "$app" "$deps zammad-init" \
+"$app_env
+Exec=zammad-railsserver
+HealthCmd=curl -sf http://127.0.0.1:3000
+HealthInterval=30s
+HealthStartupCmd=curl -sf http://127.0.0.1:3000
+HealthStartupInterval=5s
+HealthStartupRetries=120
+Notify=healthy"
+    zq zammad-scheduler scheduler "$app" "$deps zammad-init" "$app_env
+Exec=zammad-scheduler"
+    zq zammad-websocket websocket "$app" "$deps zammad-init" "$app_env
+Exec=zammad-websocket"
+    zq zammad-nginx "nginx (http on 127.0.0.1:8080)" "$app" "zammad-railsserver zammad-websocket" \
+"EnvironmentFile=/etc/zammad/zammad.env
+Exec=zammad-nginx
+PublishPort=127.0.0.1:8080:8080"
+    zq zammad-backup backup "$app" "$deps zammad-init" \
+"EnvironmentFile=/etc/zammad/zammad.env
+RunInit=true
+Exec=zammad-backup
+User=0:0
+Volume=zammad-storage:/opt/zammad/storage
+Volume=zammad-backup:/var/tmp/zammad"
+    unset -f zq
+
+    # TLS in front of the nginx of zammad, websockets included
+    [ -f /etc/nginx/dhparam.pem ] || generate_dhparam
+    rm -f /etc/nginx/sites-enabled/default
+    cat << EOF > /etc/nginx/sites-available/zammad-podman.conf
+# written by the zamba-lxc-toolbox (inst_zammad_quadlets)
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $fqdn;
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name $fqdn;
+    ssl_certificate /etc/ssl/certs/ssl-cert-snakeoil.pem;
+    ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;
+    ssl_dhparam /etc/nginx/dhparam.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 50M;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 86400;
+    }
+}
+EOF
+    ln -sf /etc/nginx/sites-available/zammad-podman.conf /etc/nginx/sites-enabled/zammad-podman.conf
+
+    systemctl daemon-reload
+    systemctl start zammad-postgresql.service zammad-redis.service zammad-memcached.service zammad-elasticsearch.service
+    if [ "${1:-}" != db-only ]; then
+        systemctl start zammad-init.service
+        systemctl start zammad-railsserver.service zammad-scheduler.service zammad-websocket.service zammad-nginx.service zammad-backup.service
+    fi
+    nginx -t && systemctl reload-or-restart nginx
+    systemctl enable --now podman-auto-update.timer
+}
+
 #### Sysvol sync of a samba DC joined to a Windows domain ####
 # Mirrors the folder of the realm in the sysvol share of a Windows DC to the
 # local sysvol, every 15 minutes (sysvol-sync.timer).

@@ -28,7 +28,7 @@ Proxmox VE Server (>=6.30) with at least one configured ZFS Pool.
 - `urbackup` => UrBackup Server [urbackup.org](https://urbackup.org)
 - `vaultwarden` => Bitwarder compatible Passwordmanager [github.com/dani-garcia/vaultwarden](https://github.com/dani-garcia/vaultwarden)
 - `zabbix` => Zabbix Monitoring server [zabbix.com](https://www.zabbix.com)
-- `zammad` => Zammad Helpdesk and Ticketing Software [zammad.org](https://zammad.org/)
+- `zammad` => Zammad Helpdesk and Ticketing Software [zammad.org](https://zammad.org/), podman quadlets (existing containers: `scripts/zammad-migrate`)
 - `zmb-ad` => ZMB (Samba) Active Directory Domain Controller, DNS Backends `SAMBA_INTERNAL` and `BIND9_DLZ` are supported
 - `zmb-ad-join` => Additional Active Directory Domain Controller joining an existing Domain
   - Domains at functional level 2012 or later: Windows clients ask for a time signature samba cannot create yet. `zmb-ad-timesync-gpo` (on the DC) creates a group policy for the classic signature, `--check` shows whether it is needed
