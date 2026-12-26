@@ -108,6 +108,44 @@ inst_crowdsec() {
     DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt install -y -qq --no-install-recommends crowdsec-firewall-bouncer-nftables
 }
 
+#### crowdsec in the nextcloud container ####
+# Logs of nextcloud (LOGFILE) and nginx in /etc/crowdsec/acquis.d; the reverse
+# proxies (PROXY: address or CIDR) are whitelisted, so crowdsec never bans
+# them. Older installers appended the nextcloud log to acquis.yaml with a
+# wrong path (/var/log/nextcloud), that block is removed.
+# usage: nextcloud_crowdsec LOGFILE [PROXY...]
+nextcloud_crowdsec() {
+    local log=$1 p wl=/etc/crowdsec/parsers/s02-enrich/zamba-proxies.yaml ips=() cidrs=()
+    shift
+    install -d -m 0755 /etc/crowdsec/acquis.d /etc/crowdsec/parsers/s02-enrich
+    if grep -qs '^ - /var/log/nextcloud/nextcloud.log$' /etc/crowdsec/acquis.yaml; then
+        perl -0pi -e 's/filenames:\n - \/var\/log\/nextcloud\/nextcloud\.log\nlabels:\n  type: Nextcloud\n---\n//' /etc/crowdsec/acquis.yaml
+    fi
+    printf 'filenames:\n  - %s\nlabels:\n  type: Nextcloud\n' "$log" > /etc/crowdsec/acquis.d/nextcloud.yaml
+    if ! grep -qs '/var/log/nginx' /etc/crowdsec/acquis.yaml /etc/crowdsec/acquis.d/*.yaml; then
+        printf 'filenames:\n  - /var/log/nginx/*.log\nlabels:\n  type: nginx\n' > /etc/crowdsec/acquis.d/nginx.yaml
+    fi
+    for p in "$@"; do
+        if [[ $p == */* ]]; then cidrs+=("$p"); else ips+=("$p"); fi
+    done
+    if [ $(( ${#ips[@]} + ${#cidrs[@]} )) -eq 0 ]; then
+        rm -f "$wl"
+        return 0
+    fi
+    {
+        printf 'name: zamba/proxies\ndescription: "reverse proxies in front of nextcloud, never banned"\n'
+        printf 'whitelist:\n  reason: "reverse proxy (NEXTCLOUD_REVPROX)"\n'
+        if [ ${#ips[@]} -gt 0 ]; then
+            printf '  ip:\n'
+            printf '    - "%s"\n' "${ips[@]}"
+        fi
+        if [ ${#cidrs[@]} -gt 0 ]; then
+            printf '  cidr:\n'
+            printf '    - "%s"\n' "${cidrs[@]}"
+        fi
+    } > "$wl"
+}
+
 #### Set repo and install Docker ####
 inst_docker() {
     apt_repo "docker" "https://download.docker.com/linux/debian/gpg" "https://download.docker.com/linux/debian" "$(lsb_release -cs)" stable

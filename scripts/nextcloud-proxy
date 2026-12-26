@@ -5,6 +5,8 @@
 #   - nginx takes the client address from X-Forwarded-For of these proxies
 #     (set_real_ip_from) and uses the DNS server of the container as resolver
 #   - nextcloud gets trusted_proxies and forwarded_for_headers
+#   - crowdsec reads the log of nextcloud (older installers pointed it to
+#     /var/log/nextcloud) and never bans the proxies
 # Without it the brute force protection of nextcloud sees only the address of
 # the proxy and slows down every user after a few failed logins.
 #
@@ -16,7 +18,7 @@
 
 set -euo pipefail
 
-usage () { sed -n '11,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage () { sed -n '13,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ $# -eq 2 ] || usage
 ctid=$1 arg=$2
 case $arg in
@@ -25,9 +27,15 @@ case $arg in
   *) [[ $arg =~ ^[0-9a-fA-F.:/,\ ]+$ ]] || { echo "not an address or network: $arg" >&2; exit 2; } ;;
 esac
 
+cd "$(dirname "$0")/.."
+pct push "$ctid" src/functions.sh /root/zamba-functions.sh
+
 pct exec "$ctid" -- bash -s "$arg" << 'INNER'
 set -euo pipefail
 arg=$1
+# shellcheck disable=SC1091
+source /root/zamba-functions.sh
+rm -f /root/zamba-functions.sh
 say () { local level=$1; shift; printf '[%s] %s\n' "$level" "$*"; }
 die () { say ERROR "$*" >&2; exit 1; }
 
@@ -41,6 +49,15 @@ nc_proxies=$("${OCC[@]}" config:system:get trusted_proxies 2> /dev/null | xargs 
 say INFO "nginx set_real_ip_from: ${nginx_proxies:-none}"
 say INFO "nextcloud trusted_proxies: ${nc_proxies:-none}"
 say INFO "nginx resolver: $(awk '$1 == "resolver" { print $2 }' $NGINX)"
+nc_log=$("${OCC[@]}" config:system:get logfile 2> /dev/null || true)
+nc_log=${nc_log:-/var/www/nextcloud/data/nextcloud.log}
+if command -v cscli > /dev/null; then
+  if grep -qsF -- "$nc_log" /etc/crowdsec/acquis.yaml /etc/crowdsec/acquis.d/*.yaml; then
+    say INFO "crowdsec reads $nc_log"
+  else
+    say INFO "crowdsec does not read the log of nextcloud ($nc_log)"
+  fi
+fi
 [ "$arg" = --check ] && exit 0
 
 proxies=""
@@ -52,6 +69,7 @@ backup=/var/backups/nextcloud-proxy/$(date +%Y%m%d-%H%M%S)
 install -d -m 0700 "$backup"
 cp -p $NGINX "$backup/"
 cp -p /var/www/nextcloud/config/config.php "$backup/"
+[ -d /etc/crowdsec ] && cp -a /etc/crowdsec "$backup/crowdsec"
 
 # set_real_ip_from 127.0.0.1 stays, the proxies follow it; the old resolver
 # was the proxy address, it becomes the DNS server of the container
@@ -81,6 +99,17 @@ if [ $i -gt 0 ]; then
   "${OCC[@]}" config:system:set forwarded_for_headers 0 --value=HTTP_X_FORWARDED_FOR > /dev/null
 else
   "${OCC[@]}" config:system:delete forwarded_for_headers > /dev/null
+fi
+if command -v cscli > /dev/null; then
+  # shellcheck disable=SC2086
+  nextcloud_crowdsec "$nc_log" $proxies
+  if crowdsec -t > "$backup/crowdsec-t.log" 2>&1; then
+    systemctl reload crowdsec
+    say OK "crowdsec: reads $nc_log, proxies never banned"
+  else
+    rm -rf /etc/crowdsec && cp -a "$backup/crowdsec" /etc/crowdsec
+    say ERROR "crowdsec -t failed, /etc/crowdsec restored (see $backup/crowdsec-t.log)"
+  fi
 fi
 say OK "proxies: ${proxies:-none}, resolver: $dns (backup in $backup)"
 INNER

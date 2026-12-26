@@ -541,22 +541,18 @@ systemctl enable notify_push
 }
 
 #### Modifying Crowdsec ####
+# reads the logs of nginx, nextcloud and ssh; the reverse proxies are never
+# banned. Behind a proxy the firewall bouncer of this container cannot block
+# a client (all packets come from the proxy): there the brute force protection
+# of nextcloud works, a bouncer on the proxy can use the decisions of this
+# crowdsec (cscli bouncers add).
 mod_crowdsec() {
 systemctl restart crowdsec
-cscli collections install crowdsecurity/nginx
-cscli collections install crowdsecurity/nextcloud
-cscli collections install crowdsecurity/sshd
-
-cat >> /etc/crowdsec/acquis.yaml << EOF
-filenames:
- - /var/log/nextcloud/nextcloud.log
-labels:
-  type: Nextcloud
----
-EOF
+cscli collections install crowdsecurity/nginx crowdsecurity/nextcloud crowdsecurity/sshd
+nextcloud_crowdsec "/$LXC_SHAREFS_MOUNTPOINT/$NEXTCLOUD_DATA/nextcloud.log" $nc_proxies
 systemctl reload crowdsec
 }
-#### Install the system !####
+#### Install the system !######## Install the system !####
 echo "=> Installing Nginx ..."
 inst_nginx
 echo "=> Modifying Nginx config for Nextcloud ..."
