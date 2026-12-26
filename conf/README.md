@@ -34,7 +34,7 @@ Defines the Proxmox storage where your LXC container's filesystem shared by Zamb
 LXC_SHAREFS_STORAGE="local-zfs"
 ```
 ### LXC_SHAREFS_MOUNTPOINT
-Defines the mountpoint of the filesystem shared by Zamba inside your LXC container (default: tank)
+Defines the mountpoint of the filesystem shared by Zamba inside your LXC container. Without it every service uses its own default from `constants-service.conf` (`tank`, `data` or `backup`). Services that keep their data in a fixed place (e.g. `var/lib/containers`, `var/piler`) ignore this value.
 ```bash
 LXC_SHAREFS_MOUNTPOINT="tank"
 ```
