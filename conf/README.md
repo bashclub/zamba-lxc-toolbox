@@ -275,6 +275,11 @@ The version can be pinned with `CMK_VERSION` in `src/checkmk/constants-service.c
 ```bash
 CMK_EDITION=community
 ```
+### CMK_PUSH_PORT
+bashclub-cmk: port of an own sshd only for the push connections of cmk-push-agent (cmk-push-sshd, [handbook](https://man.bashclub.org/cmk-push-agent/server/push-sshd/)); the admin sshd stays on 22. Empty (default): one sshd for both, as before. A port forwarding from outside must point to this port, not to 22.
+```bash
+CMK_PUSH_PORT=""
+```
 ### Kopano-Section
 
 ### KOPANO_FQDN

@@ -202,6 +202,12 @@ CMK_EDITION=community
 # Major releases (e.g. 2.4 -> 2.5) are never installed automatically.
 CMK_AUTO_UPDATE=1
 
+# bashclub-cmk: port of an own sshd only for the push connections of cmk-push-agent
+# (cmk-push-sshd); the admin sshd stays on 22. Empty: one sshd for both, as before.
+# A port forwarding from outside must point to this port, not to 22.
+# https://man.bashclub.org/cmk-push-agent/server/push-sshd/
+CMK_PUSH_PORT=""
+
 ############### vaultwarden Section ###############
 
 # Enable/disable signups (true/false)

@@ -83,7 +83,9 @@ chown $CMK_INSTANCE /opt/omd/sites/$CMK_INSTANCE/local/share/check_mk/notificati
 
 DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical apt -y -qq install cmk-push-server
 
-cmk-push-setup
+# CMK_PUSH_PORT set: an own sshd only for the push connections on that port
+# (cmk-push-sshd), the admin sshd stays on 22; empty: one sshd as before
+cmk-push-setup ${CMK_PUSH_PORT:+--push-port "$CMK_PUSH_PORT"} < /dev/null
 
 # automatic patch updates (switch: CMK_AUTO_UPDATE in zamba.conf)
 inst_cmk_autoupdate
