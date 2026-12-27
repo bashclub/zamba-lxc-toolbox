@@ -277,6 +277,8 @@ CMK_EDITION=community
 ```
 ### CMK_PUSH_PORT
 bashclub-cmk: port of an own sshd only for the push connections of cmk-push-agent (cmk-push-sshd, [handbook](https://man.bashclub.org/cmk-push-agent/server/push-sshd/)); the admin sshd stays on 22. Empty (default): one sshd for both, as before. A port forwarding from outside must point to this port, not to 22.
+
+Existing containers with registered hosts: `cmk-push-ssh-migrate --push-port PORT` in the container shows the plan, `cmk-push-ssh-migrate --apply --push-port PORT` applies it with a backup for `--rollback`.
 ```bash
 CMK_PUSH_PORT=""
 ```

@@ -206,6 +206,7 @@ CMK_AUTO_UPDATE=1
 # (cmk-push-sshd); the admin sshd stays on 22. Empty: one sshd for both, as before.
 # A port forwarding from outside must point to this port, not to 22.
 # https://man.bashclub.org/cmk-push-agent/server/push-sshd/
+# Existing containers: cmk-push-ssh-migrate --push-port PORT shows the plan, --apply applies it.
 CMK_PUSH_PORT=""
 
 ############### vaultwarden Section ###############
